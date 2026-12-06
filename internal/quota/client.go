@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -47,7 +48,7 @@ type inflightLookup struct {
 //            |-- matching exhausted bucket with resetTime -> resetTime
 //            +-- omitted resetTime or HTTP/parse error    -> now + 5m
 //
-// Locking: mu guards inflight and lastUserAgent; never held across network I/O.
+// Locking: mu guards inflight, lastUserAgent, and cache; never held across network I/O.
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
@@ -56,6 +57,7 @@ type Client struct {
 	mu            sync.Mutex
 	inflight      map[flightKey]*inflightLookup
 	lastUserAgent string
+	cache         *Cache
 }
 
 // NewClient constructs a quota Client targeting baseURL.
@@ -76,13 +78,43 @@ func NewClient(baseURL string, httpClient *http.Client) *Client {
 	}
 }
 
+// ObserveUserAgent records a non-empty User-Agent for subsequent quota requests
+// that do not pass an explicit per-request User-Agent.
+func (c *Client) ObserveUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		return
+	}
+	c.mu.Lock()
+	c.lastUserAgent = ua
+	c.mu.Unlock()
+}
+
+// SetCache attaches an optional Cache updated whenever a quota summary succeeds.
+func (c *Client) SetCache(cache *Cache) {
+	c.mu.Lock()
+	c.cache = cache
+	c.mu.Unlock()
+}
+
+// FetchSummary queries Cloud Code for alias's full bucket summary, updates the
+// attached cache when present, and returns the parsed AccountQuota.
+func (c *Client) FetchSummary(
+	ctx context.Context,
+	alias, accessToken, userAgent string,
+) (AccountQuota, error) {
+	ua := c.resolveUserAgent(userAgent)
+	return c.fetchSummaryWithUA(ctx, alias, accessToken, ua)
+}
+
 // LookupResetTime returns the reset timestamp for an exhausted quota bucket
 // matching (alias, group), falling back to now + DefaultFallbackCooldown on
 // error or missing resetTime.
 //
 // Guarantees: concurrent calls for the same (alias, group) execute at most one
-// upstream HTTP request; the triggering User-Agent is forwarded verbatim (or
-// falls back to the last observed User-Agent, never a hardcoded version).
+// upstream HTTP request; successful responses also refresh the attached cache;
+// the triggering User-Agent is forwarded verbatim (or falls back to the last
+// observed User-Agent, never a hardcoded version).
 func (c *Client) LookupResetTime(
 	ctx context.Context,
 	alias, accessToken, userAgent string,
@@ -105,7 +137,7 @@ func (c *Client) LookupResetTime(
 				c.mu.Unlock()
 				close(call.done)
 			}()
-			call.resetTime = c.fetchResetTime(lookupCtx, accessToken, ua, group)
+			call.resetTime = c.fetchResetTime(lookupCtx, alias, accessToken, ua, group)
 		}()
 	}
 	c.mu.Unlock()
@@ -119,6 +151,7 @@ func (c *Client) LookupResetTime(
 }
 
 func (c *Client) resolveUserAgent(userAgent string) string {
+	userAgent = strings.TrimSpace(userAgent)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if userAgent != "" {
@@ -126,6 +159,13 @@ func (c *Client) resolveUserAgent(userAgent string) string {
 		return userAgent
 	}
 	return c.lastUserAgent
+}
+
+func (c *Client) getCache() *Cache {
+	c.mu.Lock()
+	cache := c.cache
+	c.mu.Unlock()
+	return cache
 }
 
 type quotaSummaryResponse struct {
@@ -141,12 +181,26 @@ type quotaSummaryResponse struct {
 
 func (c *Client) fetchResetTime(
 	ctx context.Context,
-	accessToken, userAgent string,
+	alias, accessToken, userAgent string,
 	group router.ModelGroup,
 ) time.Time {
 	fallback := c.now().Add(DefaultFallbackCooldown)
 
-	// 1. Build POST request with bearer token and copied User-Agent.
+	summary, err := c.fetchSummaryWithUA(ctx, alias, accessToken, userAgent)
+	if err != nil {
+		return fallback
+	}
+	if resetTime, ok := extractExhaustedResetTime(summary, group); ok {
+		return resetTime
+	}
+	return fallback
+}
+
+func (c *Client) fetchSummaryWithUA(
+	ctx context.Context,
+	alias, accessToken, userAgent string,
+) (AccountQuota, error) {
+	// 1. Build POST request with bearer token and resolved User-Agent.
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
@@ -154,7 +208,7 @@ func (c *Client) fetchResetTime(
 		bytes.NewReader([]byte("{}")),
 	)
 	if err != nil {
-		return fallback
+		return AccountQuota{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -165,54 +219,76 @@ func (c *Client) fetchResetTime(
 	// 2. Execute request and read bounded JSON body.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fallback
+		return AccountQuota{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
-		return fallback
+		return AccountQuota{}, fmt.Errorf("quota summary HTTP %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {
-		return fallback
+		return AccountQuota{}, err
 	}
 
-	// 3. Parse exhausted buckets matching group and return latest resetTime.
-	if resetTime, ok := parseExhaustedResetTime(body, group); ok {
-		return resetTime
+	// 3. Parse buckets and refresh the attached cache when present.
+	summary, err := parseAccountQuota(body, c.now().UTC())
+	if err != nil {
+		return AccountQuota{}, err
 	}
-	return fallback
+	if cache := c.getCache(); cache != nil && alias != "" {
+		cache.Set(alias, summary)
+	}
+	return summary, nil
 }
 
-// parseExhaustedResetTime extracts the latest resetTime among buckets matching
+func parseAccountQuota(body []byte, fetchedAt time.Time) (AccountQuota, error) {
+	var raw quotaSummaryResponse
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return AccountQuota{}, err
+	}
+
+	buckets := make([]BucketSnapshot, 0)
+	for _, g := range raw.Groups {
+		for _, b := range g.Buckets {
+			snap := BucketSnapshot{
+				BucketID:          b.BucketID,
+				Window:            b.Window,
+				RemainingFraction: b.RemainingFraction,
+			}
+			if b.ResetTime != "" {
+				if ts, err := time.Parse(time.RFC3339Nano, b.ResetTime); err == nil {
+					utc := ts.UTC()
+					snap.ResetTime = &utc
+				}
+			}
+			buckets = append(buckets, snap)
+		}
+	}
+	return AccountQuota{
+		FetchedAt: fetchedAt,
+		Buckets:   buckets,
+	}, nil
+}
+
+// extractExhaustedResetTime returns the latest resetTime among buckets matching
 // group whose remainingFraction is at most exhaustedThreshold (0.01).
 //
 // Examples: GroupGemini matches "gemini-5h"/"gemini-weekly"; Group3P matches "3p-5h"/"3p-weekly".
-func parseExhaustedResetTime(body []byte, group router.ModelGroup) (time.Time, bool) {
-	var summary quotaSummaryResponse
-	if err := json.Unmarshal(body, &summary); err != nil {
-		return time.Time{}, false
-	}
-
+func extractExhaustedResetTime(summary AccountQuota, group router.ModelGroup) (time.Time, bool) {
 	prefix := groupBucketPrefix(group)
 	var latest time.Time
-	for _, g := range summary.Groups {
-		for _, b := range g.Buckets {
-			if !strings.HasPrefix(strings.ToLower(b.BucketID), prefix) {
-				continue
-			}
-			if b.RemainingFraction > exhaustedThreshold || b.ResetTime == "" {
-				continue
-			}
-			ts, err := time.Parse(time.RFC3339Nano, b.ResetTime)
-			if err != nil {
-				continue
-			}
-			if ts.After(latest) {
-				latest = ts
-			}
+	for _, b := range summary.Buckets {
+		if !strings.HasPrefix(strings.ToLower(b.BucketID), prefix) {
+			continue
+		}
+		if b.RemainingFraction > exhaustedThreshold || b.ResetTime == nil {
+			continue
+		}
+		if b.ResetTime.After(latest) {
+			latest = *b.ResetTime
 		}
 	}
 	if latest.IsZero() {

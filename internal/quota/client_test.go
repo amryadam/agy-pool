@@ -193,3 +193,197 @@ func TestLookupResetTimeCoalescesConcurrentCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchSummaryUpdatesCacheAndUsesObservedUserAgent(t *testing.T) {
+	const (
+		wantUA    = "antigravity/cli/1.2.3 (darwin; arm64; auth_method=consumer)"
+		wantReset = "2026-12-06T12:13:14Z"
+	)
+
+	var gotUA string
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.72, "resetTime": "` + wantReset + `"},
+						{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	cache := quota.NewCache()
+	client := quota.NewClient(srv.URL, srv.Client())
+	client.SetCache(cache)
+	client.ObserveUserAgent(wantUA)
+	// Empty observation must not clear the previously observed User-Agent.
+	client.ObserveUserAgent("")
+
+	summary, err := client.FetchSummary(context.Background(), "primary", "tok-1", "")
+	if err != nil {
+		t.Fatalf("FetchSummary error: %v", err)
+	}
+	if gotUA != wantUA {
+		t.Errorf("User-Agent = %q, want %q", gotUA, wantUA)
+	}
+	if gotAuth != "Bearer tok-1" {
+		t.Errorf("Authorization = %q, want Bearer tok-1", gotAuth)
+	}
+	if summary.FetchedAt.IsZero() {
+		t.Error("FetchedAt is zero")
+	}
+	if len(summary.Buckets) != 2 {
+		t.Fatalf("len(Buckets) = %d, want 2", len(summary.Buckets))
+	}
+	if summary.Buckets[0].BucketID != "gemini-5h" || summary.Buckets[0].RemainingFraction != 0.72 {
+		t.Errorf("bucket[0] = %+v, want gemini-5h @ 0.72", summary.Buckets[0])
+	}
+	wantResetTime, _ := time.Parse(time.RFC3339, wantReset)
+	if summary.Buckets[0].ResetTime == nil || !summary.Buckets[0].ResetTime.Equal(wantResetTime) {
+		t.Errorf("bucket[0].ResetTime = %v, want %v", summary.Buckets[0].ResetTime, wantResetTime)
+	}
+	if summary.Buckets[1].ResetTime != nil {
+		t.Errorf("bucket[1].ResetTime = %v, want nil", summary.Buckets[1].ResetTime)
+	}
+
+	cached, ok := cache.Get("primary")
+	if !ok {
+		t.Fatal("expected cache hit for primary")
+	}
+	if len(cached.Buckets) != 2 {
+		t.Fatalf("cached len(Buckets) = %d, want 2", len(cached.Buckets))
+	}
+}
+
+func TestLookupResetTimePopulatesAttachedCache(t *testing.T) {
+	const wantReset = "2026-12-06T14:00:00Z"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.0, "resetTime": "` + wantReset + `"},
+						{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.85}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	cache := quota.NewCache()
+	client := quota.NewClient(srv.URL, srv.Client())
+	client.SetCache(cache)
+
+	got := client.LookupResetTime(context.Background(), "primary", "tok-1", "agy/1.0", router.GroupGemini)
+	wantTime, _ := time.Parse(time.RFC3339, wantReset)
+	if !got.Equal(wantTime) {
+		t.Fatalf("LookupResetTime = %v, want %v", got, wantTime)
+	}
+
+	cached, ok := cache.Get("primary")
+	if !ok {
+		t.Fatal("expected LookupResetTime to populate attached cache")
+	}
+	if len(cached.Buckets) != 2 {
+		t.Fatalf("cached len(Buckets) = %d, want 2", len(cached.Buckets))
+	}
+	if cached.Buckets[1].BucketID != "3p-5h" || cached.Buckets[1].RemainingFraction != 0.85 {
+		t.Errorf("cached bucket[1] = %+v, want 3p-5h @ 0.85", cached.Buckets[1])
+	}
+}
+
+func TestFetchSummaryReturnsErrorOnHTTPFailureWithoutClobberingCache(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	cache := quota.NewCache()
+	prev := quota.AccountQuota{
+		FetchedAt: time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC),
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.9},
+		},
+	}
+	cache.Set("primary", prev)
+
+	client := quota.NewClient(srv.URL, srv.Client())
+	client.SetCache(cache)
+
+	if _, err := client.FetchSummary(context.Background(), "primary", "tok-1", "agy/1.0"); err == nil {
+		t.Fatal("expected error on HTTP 503, got nil")
+	}
+	cached, ok := cache.Get("primary")
+	if !ok || len(cached.Buckets) != 1 || cached.Buckets[0].RemainingFraction != 0.9 {
+		t.Fatalf("cache was unexpectedly modified on HTTP error: %+v (ok=%v)", cached, ok)
+	}
+}
+
+func TestCacheDefensiveCloneAndConcurrency(t *testing.T) {
+	cache := quota.NewCache()
+	wantReset := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	resetCopy := wantReset
+	orig := quota.AccountQuota{
+		FetchedAt: time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC),
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.5, ResetTime: &resetCopy},
+		},
+	}
+
+	cache.Set("primary", orig)
+	// Mutate caller's slice and pointer after Set.
+	orig.Buckets[0].RemainingFraction = 0.0
+	*orig.Buckets[0].ResetTime = wantReset.Add(time.Hour)
+
+	got, ok := cache.Get("primary")
+	if !ok {
+		t.Fatal("expected primary in cache")
+	}
+	if got.Buckets[0].RemainingFraction != 0.5 {
+		t.Fatalf("cached RemainingFraction mutated to %v, want 0.5", got.Buckets[0].RemainingFraction)
+	}
+	if !got.Buckets[0].ResetTime.Equal(wantReset) {
+		t.Fatalf("cached ResetTime mutated to %v, want %v", got.Buckets[0].ResetTime, wantReset)
+	}
+
+	// Mutate returned snapshot and verify cache remains unchanged.
+	snap := cache.Snapshot()
+	snap["primary"].Buckets[0].RemainingFraction = 0.1
+	got2, _ := cache.Get("primary")
+	if got2.Buckets[0].RemainingFraction != 0.5 {
+		t.Fatalf("snapshot mutation leaked into cache: %v", got2.Buckets[0].RemainingFraction)
+	}
+
+	refreshedAt := time.Date(2026, 12, 6, 14, 30, 0, 0, time.UTC)
+	cache.MarkRefreshed(refreshedAt)
+	if !cache.LastRefresh().Equal(refreshedAt) {
+		t.Fatalf("LastRefresh = %v, want %v", cache.LastRefresh(), refreshedAt)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			cache.Set("primary", got2)
+			cache.MarkRefreshed(refreshedAt)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = cache.Get("primary")
+			_ = cache.Snapshot()
+			_ = cache.LastRefresh()
+		}()
+	}
+	wg.Wait()
+}
