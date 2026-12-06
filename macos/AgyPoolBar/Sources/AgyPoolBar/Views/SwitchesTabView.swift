@@ -79,7 +79,7 @@ struct SwitchesTabView: View {
 
                                 if index < events.count - 1 {
                                     Rectangle()
-                                        .fill(Color.white.opacity(0.06))
+                                        .fill(theme.borderSubtle)
                                         .frame(height: 1)
                                 }
                             }
