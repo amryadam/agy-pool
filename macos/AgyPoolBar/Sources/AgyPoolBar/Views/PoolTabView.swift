@@ -348,61 +348,145 @@ private struct QuotaMetersGrid: View {
     let theme: Theme
     let usesCardPalette: Bool
 
-    private static let definitions: [(label: String, bucketID: String, group: String)] = [
-        ("Gemini 5h", "gemini-5h", "gemini"),
-        ("Gemini weekly", "gemini-weekly", "gemini"),
-        ("Claude/GPT 5h", "3p-5h", "3p"),
-        ("Claude/GPT wk", "3p-weekly", "3p"),
-    ]
+    var body: some View {
+        VStack(spacing: 8) {
+            GeminiQuotaGroup(
+                account: account,
+                now: now,
+                theme: theme,
+                usesCardPalette: usesCardPalette
+            )
 
-    private static let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-    ]
+            SecondaryThirdPartyStrip(
+                account: account,
+                now: now,
+                theme: theme,
+                usesCardPalette: usesCardPalette
+            )
+        }
+    }
+}
+
+private struct GeminiQuotaGroup: View {
+    let account: AccountStatus
+    let now: Date
+    let theme: Theme
+    let usesCardPalette: Bool
+
+    private var groupBackground: Color {
+        usesCardPalette
+            ? (theme.isDark ? Color.white.opacity(0.035) : Color.black.opacity(0.025))
+            : Color.white.opacity(0.035)
+    }
+
+    private var groupBorder: Color {
+        usesCardPalette ? theme.borderSubtle : Color(red: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x24 / 255.0)
+    }
+
+    private var titleColor: Color {
+        usesCardPalette ? theme.inkStrong : .white
+    }
+
+    private var subColor: Color {
+        usesCardPalette ? theme.inkMeta : theme.activeCardReset
+    }
+
+    private var isGeminiCooling: Bool {
+        guard let until = account.cooldowns?["gemini"] else { return false }
+        return until > now
+    }
 
     var body: some View {
-        LazyVGrid(columns: Self.columns, spacing: 10) {
-            ForEach(Self.definitions, id: \.bucketID) { def in
-                QuotaMeterCell(
-                    label: def.label,
-                    bucket: account.bucket(for: def.bucketID),
-                    isCooling: isGroupCooling(def.group),
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("GEMINI")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(titleColor)
+
+                Spacer(minLength: 6)
+
+                Text("5h + Weekly")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(subColor)
+            }
+
+            VStack(spacing: 8) {
+                GeminiPairedRow(
+                    windowTag: "5h",
+                    isPrimaryWindow: true,
+                    bucket: account.bucket(for: "gemini-5h"),
+                    isCooling: isGeminiCooling,
+                    now: now,
+                    theme: theme,
+                    usesCardPalette: usesCardPalette
+                )
+
+                GeminiPairedRow(
+                    windowTag: "WK",
+                    isPrimaryWindow: false,
+                    bucket: account.bucket(for: "gemini-weekly"),
+                    isCooling: false,
                     now: now,
                     theme: theme,
                     usesCardPalette: usesCardPalette
                 )
             }
         }
-    }
-
-    private func isGroupCooling(_ group: String) -> Bool {
-        guard let until = account.cooldowns?[group] else { return false }
-        return until > now
+        .padding(.vertical, 10)
+        .padding(.horizontal, 11)
+        .background(groupBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(groupBorder, lineWidth: 1)
+        )
     }
 }
 
-private struct QuotaMeterCell: View {
-    let label: String
+private struct GeminiPairedRow: View {
+    let windowTag: String
+    let isPrimaryWindow: Bool
     let bucket: BucketSnapshot?
     let isCooling: Bool
     let now: Date
     let theme: Theme
     let usesCardPalette: Bool
 
-    private var labelColor: Color {
-        usesCardPalette ? theme.inkSecondary : theme.activeCardLabel
+    private var tagForeground: Color {
+        if usesCardPalette {
+            return isPrimaryWindow ? theme.inkStrong : theme.inkSecondary
+        }
+        return isPrimaryWindow ? .white : Color(red: 0xB5 / 255.0, green: 0xB5 / 255.0, blue: 0xB5 / 255.0)
     }
 
-    private var valueColor: Color {
-        usesCardPalette ? theme.inkStrong : theme.activeCardText
+    private var tagBackground: Color {
+        if usesCardPalette {
+            if theme.isDark {
+                return Color.white.opacity(isPrimaryWindow ? 0.12 : 0.04)
+            }
+            return Color.black.opacity(isPrimaryWindow ? 0.09 : 0.04)
+        }
+        return Color.white.opacity(isPrimaryWindow ? 0.12 : 0.04)
     }
 
-    private var trackColor: Color {
-        usesCardPalette ? theme.trackBg : theme.activeCardTrack
+    private var tagBorder: Color {
+        if usesCardPalette && !theme.isDark {
+            return Color.black.opacity(isPrimaryWindow ? 0.12 : 0.08)
+        }
+        return Color.white.opacity(isPrimaryWindow ? 0.10 : 0.08)
+    }
+
+    private var pctColor: Color {
+        usesCardPalette ? theme.inkStrong : .white
     }
 
     private var resetColor: Color {
-        usesCardPalette ? theme.inkMeta : theme.activeCardReset
+        usesCardPalette ? theme.inkMeta : Color(red: 0x7A / 255.0, green: 0x7A / 255.0, blue: 0x7A / 255.0)
+    }
+
+    private var trackColor: Color {
+        usesCardPalette ? theme.trackBg : Color.white.opacity(0.11)
     }
 
     private var fillFraction: CGFloat {
@@ -421,31 +505,39 @@ private struct QuotaMeterCell: View {
         return theme.statusGreen
     }
 
-    private var percentText: String {
-        bucket.map { "\($0.percent)%" } ?? "—"
-    }
-
     private var resetText: String {
         guard let bucket else { return "—" }
         let formatted = CountdownFormatter.format(until: bucket.resetTime, now: now)
-        return formatted == "—" ? "—" : "resets in \(formatted)"
+        return formatted == "—" ? "full window" : "resets in \(formatted)"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(label)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(labelColor)
-                    .lineLimit(1)
+            HStack(spacing: 7) {
+                Text(windowTag)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(tagForeground)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2.5)
+                    .background(tagBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(tagBorder, lineWidth: 0.75)
+                    )
 
-                Spacer(minLength: 4)
-
-                Text(percentText)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                Text(resetText)
+                    .font(.system(size: 11))
                     .monospacedDigit()
-                    .foregroundStyle(valueColor)
+                    .foregroundStyle(resetColor)
                     .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Text(bucket.map { "\($0.percent)%" } ?? "—")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(pctColor)
             }
 
             GeometryReader { proxy in
@@ -459,14 +551,139 @@ private struct QuotaMeterCell: View {
                         .animation(.easeOut(duration: 0.35), value: fillFraction)
                 }
             }
-            .frame(height: 5)
-
-            Text(resetText)
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundStyle(resetColor)
-                .lineLimit(1)
+            .frame(height: 6)
         }
+    }
+}
+
+private struct SecondaryThirdPartyStrip: View {
+    let account: AccountStatus
+    let now: Date
+    let theme: Theme
+    let usesCardPalette: Bool
+
+    private var stripBackground: Color {
+        usesCardPalette
+            ? (theme.isDark ? Color.white.opacity(0.018) : Color.black.opacity(0.02))
+            : Color.white.opacity(0.018)
+    }
+
+    private var stripBorder: Color {
+        usesCardPalette ? theme.borderSubtle : Color(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1C / 255.0)
+    }
+
+    private var labelColor: Color {
+        usesCardPalette ? theme.inkMeta : theme.activeCardReset
+    }
+
+    private var is3PCooling: Bool {
+        guard let until = account.cooldowns?["3p"] else { return false }
+        return until > now
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 5) {
+                Text("Claude / GPT")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(labelColor)
+                    .lineLimit(1)
+
+                Text("3P")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(labelColor.opacity(0.85))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(labelColor.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 12) {
+                SecondaryMiniItem(
+                    label: "5h",
+                    bucket: account.bucket(for: "3p-5h"),
+                    isCooling: is3PCooling,
+                    theme: theme,
+                    usesCardPalette: usesCardPalette
+                )
+
+                SecondaryMiniItem(
+                    label: "wk",
+                    bucket: account.bucket(for: "3p-weekly"),
+                    isCooling: false,
+                    theme: theme,
+                    usesCardPalette: usesCardPalette
+                )
+            }
+        }
+        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .background(stripBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(stripBorder, lineWidth: 1)
+        )
+    }
+}
+
+private struct SecondaryMiniItem: View {
+    let label: String
+    let bucket: BucketSnapshot?
+    let isCooling: Bool
+    let theme: Theme
+    let usesCardPalette: Bool
+
+    private var trackColor: Color {
+        usesCardPalette ? theme.trackBg : Color.white.opacity(0.08)
+    }
+
+    private var fillFraction: CGFloat {
+        guard let bucket else { return 0 }
+        return CGFloat(min(max(bucket.percent, 2), 100)) / 100.0
+    }
+
+    private var fillColor: Color {
+        guard let bucket else { return trackColor }
+        if bucket.percent <= 15 {
+            return theme.statusRed
+        }
+        if isCooling || bucket.percent <= 40 {
+            return theme.statusAmber
+        }
+        return theme.statusGreen
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(usesCardPalette ? theme.inkMeta : Color(red: 0x66 / 255.0, green: 0x66 / 255.0, blue: 0x66 / 255.0))
+
+                Spacer(minLength: 2)
+
+                Text(bucket.map { "\($0.percent)%" } ?? "—")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(usesCardPalette ? theme.inkSecondary : Color(red: 0x9E / 255.0, green: 0x9E / 255.0, blue: 0x9E / 255.0))
+            }
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(trackColor)
+
+                    Capsule()
+                        .fill(fillColor.opacity(0.72))
+                        .frame(width: max(0, proxy.size.width * fillFraction))
+                }
+            }
+            .frame(height: 3)
+        }
+        .frame(width: 64)
     }
 }
 
