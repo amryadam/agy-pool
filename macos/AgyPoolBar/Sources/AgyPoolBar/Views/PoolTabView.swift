@@ -80,7 +80,7 @@ struct PoolTabView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 if let banner = alertBanner {
                     StateAlertBanner(banner: banner, theme: theme, isBusy: store.isBusy)
                 }
@@ -104,12 +104,13 @@ struct PoolTabView: View {
 
                 HStack {
                     Text("BACKUP POOL")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(0.7)
-                        .foregroundStyle(theme.inkSecondary)
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(theme.inkMeta)
                     Spacer()
                     Text("\(readyBackupCount) ready")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .tracking(0.8)
                         .foregroundStyle(theme.inkMeta)
                 }
                 .padding(.top, 2)
@@ -122,9 +123,9 @@ struct PoolTabView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 18)
                         .background(theme.surfaceCard)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(theme.borderCard, lineWidth: 1)
                         )
                 } else {
@@ -150,8 +151,9 @@ struct PoolTabView: View {
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 18)
         }
     }
 
@@ -160,18 +162,6 @@ struct PoolTabView: View {
             && !account.suspended
             && !account.authError
             && account.activeCooldown(now: store.now) == nil
-    }
-}
-
-private struct GlowingStatusDot: View {
-    let color: Color
-    var glows = true
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 7, height: 7)
-            .shadow(color: glows ? color.opacity(0.5) : .clear, radius: 4)
     }
 }
 
@@ -213,17 +203,19 @@ private struct StateAlertBanner: View {
         switch banner.tone {
         case .amber: theme.statusAmber.opacity(0.5)
         case .red: theme.statusRed.opacity(0.5)
-        case .offline: theme.borderCard
+        case .offline: theme.borderRule
         }
     }
 
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
-                GlowingStatusDot(color: dotColor, glows: banner.tone != .offline)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
 
                 Text(banner.message)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(accentColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -235,10 +227,10 @@ private struct StateAlertBanner: View {
                     Text(title)
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(accentColor)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(accentColor, lineWidth: 1)
                         )
                 }
@@ -246,12 +238,12 @@ private struct StateAlertBanner: View {
                 .disabled(isBusy)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(theme.surfaceCard)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
         )
     }
@@ -265,68 +257,82 @@ private struct ActiveAccountHeroCard: View {
     let onToggle: (Bool) -> Void
     let onUnsuspend: () -> Void
 
-    private var statusDotColor: Color {
-        if !isOnline || !account.enabled {
-            return theme.inkMeta
+    private static let meterDefinitions: [(label: String, bucketID: String, group: String)] = [
+        ("Gemini 5h", "gemini-5h", "gemini"),
+        ("Gemini weekly", "gemini-weekly", "gemini"),
+        ("Claude/GPT 5h", "3p-5h", "3p"),
+        ("Claude/GPT wk", "3p-weekly", "3p"),
+    ]
+
+    private var heroPercentText: String {
+        if let pct = account.percent(for: "gemini-5h") {
+            return "\(pct)%"
         }
-        if account.suspended || account.authError {
-            return theme.statusRed
-        }
-        if account.activeCooldown(now: now) != nil {
-            return theme.statusAmber
-        }
-        return theme.statusGreen
+        return "—"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 8) {
-                    GlowingStatusDot(
-                        color: statusDotColor,
-                        glows: isOnline && account.enabled
-                    )
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(theme.activeDiscBackground)
+                            .frame(width: 20, height: 20)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(theme.activeDiscInk)
+                    }
 
-                    Text(account.alias)
-                        .font(.system(size: 15, weight: .semibold))
-                        .tracking(-0.15)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.alias)
+                            .font(.system(size: 20, weight: .semibold))
+                            .tracking(-0.5)
+                            .foregroundStyle(theme.activeCardInk)
+                            .lineLimit(1)
+
+                        Text(account.email)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(theme.activeCardMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(heroPercentText)
+                        .font(.system(size: 28, weight: .medium))
+                        .monospacedDigit()
+                        .tracking(-1.0)
                         .foregroundStyle(theme.activeCardInk)
                         .lineLimit(1)
 
-                    Text("ACTIVE")
-                        .font(.system(size: 10, weight: .medium))
-                        .tracking(0.5)
-                        .foregroundStyle(theme.statusGreen)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(theme.statusGreen.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    Text("gemini 5h")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(theme.activeCardMuted)
                 }
-                .layoutPriority(1)
-
-                Spacer(minLength: 6)
-
-                Text(account.email)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(theme.activeCardMuted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
             }
 
-            QuotaMetersGrid(
-                account: account,
-                now: now,
-                theme: theme,
-                usesCardPalette: !theme.isDark
-            )
+            VStack(spacing: 10) {
+                ForEach(Self.meterDefinitions, id: \.bucketID) { def in
+                    QuotaMeterRow(
+                        label: def.label,
+                        bucket: account.bucket(for: def.bucketID),
+                        isCooling: isGroupCooling(def.group),
+                        now: now,
+                        theme: theme
+                    )
+                }
+            }
         }
-        .padding(.vertical, 13)
-        .padding(.horizontal, 14)
-        .background(theme.activeHeroBg)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(16)
+        .background(theme.activeCardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(theme.activeHeroBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(theme.borderActive, lineWidth: 1.5)
         )
         .opacity(isOnline ? 1.0 : 0.45)
         .contextMenu {
@@ -340,158 +346,36 @@ private struct ActiveAccountHeroCard: View {
             }
         }
     }
-}
 
-private struct QuotaMetersGrid: View {
-    let account: AccountStatus
-    let now: Date
-    let theme: Theme
-    let usesCardPalette: Bool
-
-    var body: some View {
-        VStack(spacing: 8) {
-            GeminiQuotaGroup(
-                account: account,
-                now: now,
-                theme: theme,
-                usesCardPalette: usesCardPalette
-            )
-
-            SecondaryThirdPartyStrip(
-                account: account,
-                now: now,
-                theme: theme,
-                usesCardPalette: usesCardPalette
-            )
-        }
-    }
-}
-
-private struct GeminiQuotaGroup: View {
-    let account: AccountStatus
-    let now: Date
-    let theme: Theme
-    let usesCardPalette: Bool
-
-    private var groupBackground: Color {
-        usesCardPalette
-            ? (theme.isDark ? Color.white.opacity(0.035) : Color.black.opacity(0.025))
-            : Color.white.opacity(0.035)
-    }
-
-    private var groupBorder: Color {
-        usesCardPalette ? theme.borderSubtle : Color(red: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x24 / 255.0)
-    }
-
-    private var titleColor: Color {
-        usesCardPalette ? theme.inkStrong : .white
-    }
-
-    private var subColor: Color {
-        usesCardPalette ? theme.inkMeta : theme.activeCardReset
-    }
-
-    private var isGeminiCooling: Bool {
-        guard let until = account.cooldowns?["gemini"] else { return false }
+    private func isGroupCooling(_ group: String) -> Bool {
+        guard let until = account.cooldowns?[group] else { return false }
         return until > now
     }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("GEMINI")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(0.5)
-                    .foregroundStyle(titleColor)
-
-                Spacer(minLength: 6)
-
-                Text("5h + Weekly")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(subColor)
-            }
-
-            VStack(spacing: 8) {
-                GeminiPairedRow(
-                    windowTag: "5h",
-                    isPrimaryWindow: true,
-                    bucket: account.bucket(for: "gemini-5h"),
-                    isCooling: isGeminiCooling,
-                    now: now,
-                    theme: theme,
-                    usesCardPalette: usesCardPalette
-                )
-
-                GeminiPairedRow(
-                    windowTag: "WK",
-                    isPrimaryWindow: false,
-                    bucket: account.bucket(for: "gemini-weekly"),
-                    isCooling: false,
-                    now: now,
-                    theme: theme,
-                    usesCardPalette: usesCardPalette
-                )
-            }
-        }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 11)
-        .background(groupBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(groupBorder, lineWidth: 1)
-        )
-    }
 }
 
-private struct GeminiPairedRow: View {
-    let windowTag: String
-    let isPrimaryWindow: Bool
+private struct QuotaMeterRow: View {
+    let label: String
     let bucket: BucketSnapshot?
     let isCooling: Bool
     let now: Date
     let theme: Theme
-    let usesCardPalette: Bool
+    var usesCardPalette = false
 
-    private var tagForeground: Color {
-        if usesCardPalette {
-            return isPrimaryWindow ? theme.inkStrong : theme.inkSecondary
-        }
-        return isPrimaryWindow ? .white : Color(red: 0xB5 / 255.0, green: 0xB5 / 255.0, blue: 0xB5 / 255.0)
-    }
-
-    private var tagBackground: Color {
-        if usesCardPalette {
-            if theme.isDark {
-                return Color.white.opacity(isPrimaryWindow ? 0.12 : 0.04)
-            }
-            return Color.black.opacity(isPrimaryWindow ? 0.09 : 0.04)
-        }
-        return Color.white.opacity(isPrimaryWindow ? 0.12 : 0.04)
-    }
-
-    private var tagBorder: Color {
-        if usesCardPalette && !theme.isDark {
-            return Color.black.opacity(isPrimaryWindow ? 0.12 : 0.08)
-        }
-        return Color.white.opacity(isPrimaryWindow ? 0.10 : 0.08)
-    }
-
-    private var pctColor: Color {
-        usesCardPalette ? theme.inkStrong : .white
-    }
-
-    private var resetColor: Color {
-        usesCardPalette ? theme.inkMeta : Color(red: 0x7A / 255.0, green: 0x7A / 255.0, blue: 0x7A / 255.0)
+    private var labelColor: Color {
+        usesCardPalette ? theme.inkSecondary : theme.activeCardMuted
     }
 
     private var trackColor: Color {
-        usesCardPalette ? theme.trackBg : Color.white.opacity(0.11)
+        usesCardPalette ? theme.meterTrack : theme.activeCardTrack
+    }
+
+    private var valueColor: Color {
+        usesCardPalette ? theme.inkPrimary : theme.activeCardInk
     }
 
     private var fillFraction: CGFloat {
         guard let bucket else { return 0 }
-        return CGFloat(min(max(bucket.percent, 2), 100)) / 100.0
+        return CGFloat(max(bucket.percent, 2)) / 100.0
     }
 
     private var fillColor: Color {
@@ -505,185 +389,40 @@ private struct GeminiPairedRow: View {
         return theme.statusGreen
     }
 
-    private var resetText: String {
+    private var valueText: String {
         guard let bucket else { return "—" }
-        let formatted = CountdownFormatter.format(until: bucket.resetTime, now: now)
-        return formatted == "—" ? "full window" : "resets in \(formatted)"
+        let reset = CountdownFormatter.format(until: bucket.resetTime, now: now)
+        return "\(bucket.percent)% · \(reset)"
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 7) {
-                Text(windowTag)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(tagForeground)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2.5)
-                    .background(tagBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(tagBorder, lineWidth: 0.75)
-                    )
-
-                Text(resetText)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(resetColor)
-                    .lineLimit(1)
-
-                Spacer(minLength: 6)
-
-                Text(bucket.map { "\($0.percent)%" } ?? "—")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(pctColor)
-            }
+        HStack(spacing: 10) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(labelColor)
+                .frame(width: 96, alignment: .leading)
+                .lineLimit(1)
 
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(trackColor)
 
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(fillColor)
                         .frame(width: max(0, proxy.size.width * fillFraction))
                         .animation(.easeOut(duration: 0.35), value: fillFraction)
                 }
             }
             .frame(height: 6)
+
+            Text(valueText)
+                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .frame(width: 84, alignment: .trailing)
+                .lineLimit(1)
         }
-    }
-}
-
-private struct SecondaryThirdPartyStrip: View {
-    let account: AccountStatus
-    let now: Date
-    let theme: Theme
-    let usesCardPalette: Bool
-
-    private var stripBackground: Color {
-        usesCardPalette
-            ? (theme.isDark ? Color.white.opacity(0.018) : Color.black.opacity(0.02))
-            : Color.white.opacity(0.018)
-    }
-
-    private var stripBorder: Color {
-        usesCardPalette ? theme.borderSubtle : Color(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1C / 255.0)
-    }
-
-    private var labelColor: Color {
-        usesCardPalette ? theme.inkMeta : theme.activeCardReset
-    }
-
-    private var is3PCooling: Bool {
-        guard let until = account.cooldowns?["3p"] else { return false }
-        return until > now
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 5) {
-                Text("Claude / GPT")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(labelColor)
-                    .lineLimit(1)
-
-                Text("3P")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(labelColor.opacity(0.85))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(labelColor.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 12) {
-                SecondaryMiniItem(
-                    label: "5h",
-                    bucket: account.bucket(for: "3p-5h"),
-                    isCooling: is3PCooling,
-                    theme: theme,
-                    usesCardPalette: usesCardPalette
-                )
-
-                SecondaryMiniItem(
-                    label: "wk",
-                    bucket: account.bucket(for: "3p-weekly"),
-                    isCooling: false,
-                    theme: theme,
-                    usesCardPalette: usesCardPalette
-                )
-            }
-        }
-        .padding(.vertical, 7)
-        .padding(.horizontal, 10)
-        .background(stripBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(stripBorder, lineWidth: 1)
-        )
-    }
-}
-
-private struct SecondaryMiniItem: View {
-    let label: String
-    let bucket: BucketSnapshot?
-    let isCooling: Bool
-    let theme: Theme
-    let usesCardPalette: Bool
-
-    private var trackColor: Color {
-        usesCardPalette ? theme.trackBg : Color.white.opacity(0.08)
-    }
-
-    private var fillFraction: CGFloat {
-        guard let bucket else { return 0 }
-        return CGFloat(min(max(bucket.percent, 2), 100)) / 100.0
-    }
-
-    private var fillColor: Color {
-        guard let bucket else { return trackColor }
-        if bucket.percent <= 15 {
-            return theme.statusRed
-        }
-        if isCooling || bucket.percent <= 40 {
-            return theme.statusAmber
-        }
-        return theme.statusGreen
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Text(label)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(usesCardPalette ? theme.inkMeta : Color(red: 0x66 / 255.0, green: 0x66 / 255.0, blue: 0x66 / 255.0))
-
-                Spacer(minLength: 2)
-
-                Text(bucket.map { "\($0.percent)%" } ?? "—")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(usesCardPalette ? theme.inkSecondary : Color(red: 0x9E / 255.0, green: 0x9E / 255.0, blue: 0x9E / 255.0))
-            }
-
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(trackColor)
-
-                    Capsule()
-                        .fill(fillColor.opacity(0.72))
-                        .frame(width: max(0, proxy.size.width * fillFraction))
-                }
-            }
-            .frame(height: 3)
-        }
-        .frame(width: 64)
     }
 }
 
@@ -694,7 +433,7 @@ private struct EmptyPoolHeroCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(isOnline ? "No Active Account" : "Daemon Offline")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(theme.activeCardInk)
 
             Text(
@@ -702,17 +441,16 @@ private struct EmptyPoolHeroCard: View {
                     ? "Run agy-pool accounts capture <alias> to add an account."
                     : "Start the agy-pool daemon to view live quota and switch accounts."
             )
-            .font(.system(size: 11, design: .monospaced))
+            .font(.system(size: 12, design: .monospaced))
             .foregroundStyle(theme.activeCardMuted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 13)
-        .padding(.horizontal, 14)
-        .background(theme.activeHeroBg)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(16)
+        .background(theme.activeCardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(theme.activeHeroBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(theme.borderActive, lineWidth: 1.5)
         )
         .opacity(isOnline ? 1.0 : 0.45)
     }
@@ -728,10 +466,8 @@ private struct BackupAccountRow: View {
     let onToggle: (Bool) -> Void
     let onUnsuspend: () -> Void
 
-    @State private var isExpanded = false
-    @State private var isHoveringCard = false
     @State private var isHoveringSwitch = false
-    @State private var isHoveringOverflow = false
+    @State private var isExpanded = false
 
     private var canSwitch: Bool {
         isOnline && account.enabled && !account.suspended && !account.authError && !isBusy
@@ -761,12 +497,12 @@ private struct BackupAccountRow: View {
             return "Disabled"
         }
         if let cooldown = account.activeCooldown(now: now) {
-            return "cooldown \(CountdownFormatter.format(until: cooldown.until, now: now))"
+            return "Cooling down · \(CountdownFormatter.format(until: cooldown.until, now: now))"
         }
         return nil
     }
 
-    private var statusBadgeColor: Color {
+    private var metaColor: Color {
         if account.suspended || account.authError {
             return theme.statusRed
         }
@@ -777,158 +513,162 @@ private struct BackupAccountRow: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        GlowingStatusDot(
-                            color: statusDotColor,
-                            glows: isOnline && account.enabled
-                        )
-
-                        Text(account.alias)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(theme.inkStrong)
-                            .lineLimit(1)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        isExpanded.toggle()
                     }
-                    .layoutPriority(1)
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 8, height: 8)
 
-                    Spacer(minLength: 6)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text(account.alias)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(theme.inkPrimary)
+                                    .lineLimit(1)
 
-                    if let overrideText = statusOverrideText {
-                        Text(overrideText)
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(statusBadgeColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(statusBadgeColor.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .lineLimit(1)
-                    } else {
-                        HStack(spacing: 10) {
-                            GeminiMiniCluster(
-                                label: "5h",
-                                bucket: account.bucket(for: "gemini-5h"),
-                                theme: theme
-                            )
-                            GeminiMiniCluster(
-                                label: "Weekly",
-                                bucket: account.bucket(for: "gemini-weekly"),
-                                theme: theme
-                            )
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(theme.inkMeta)
+                                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            }
+
+                            if let overrideText = statusOverrideText {
+                                Text(overrideText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(metaColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            } else if !isExpanded {
+                                HStack(spacing: 10) {
+                                    GeminiMiniBar(
+                                        label: "5h",
+                                        bucket: account.bucket(for: "gemini-5h"),
+                                        theme: theme
+                                    )
+                                    GeminiMiniBar(
+                                        label: "wk",
+                                        bucket: account.bucket(for: "gemini-weekly"),
+                                        theme: theme
+                                    )
+                                }
+                            }
                         }
                     }
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(theme.inkSecondary)
-                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 11)
-                .padding(.horizontal, 12)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                HStack(spacing: 6) {
+                    Menu {
+                        Button(account.enabled ? "Disable Account" : "Enable Account") {
+                            onToggle(!account.enabled)
+                        }
+                        if account.suspended {
+                            Button("Clear Suspension") {
+                                onUnsuspend()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.inkMeta)
+                            .frame(width: 24, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(!isOnline || isBusy)
+
+                    Button(action: onSwitch) {
+                        Text("Switch")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.inkPrimary)
+                            .padding(.horizontal, 13)
+                            .frame(height: 34)
+                            .background(
+                                isHoveringSwitch && canSwitch
+                                    ? theme.surfaceButtonHover
+                                    : theme.surfaceButton
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        isHoveringSwitch && canSwitch
+                                            ? theme.borderActive
+                                            : theme.borderRule,
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSwitch)
+                    .opacity(canSwitch ? 1.0 : 0.35)
+                    .onHover { hovering in
+                        isHoveringSwitch = hovering
+                    }
+                }
             }
-            .buttonStyle(.plain)
 
             if isExpanded {
-                Rectangle()
-                    .fill(theme.borderSubtle)
-                    .frame(height: 1)
+                Divider()
+                    .overlay(theme.borderSubtle)
 
-                VStack(spacing: 10) {
-                    QuotaMetersGrid(
-                        account: account,
+                VStack(spacing: 8) {
+                    QuotaMeterRow(
+                        label: "Gemini 5h",
+                        bucket: account.bucket(for: "gemini-5h"),
+                        isCooling: account.cooldowns?["gemini"].map { $0 > now } ?? false,
                         now: now,
                         theme: theme,
                         usesCardPalette: true
                     )
-
-                    HStack(spacing: 8) {
-                        Button(action: onSwitch) {
-                            Text("Switch to \(account.alias)")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.inkStrong)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 30)
-                                .background(
-                                    isHoveringSwitch && canSwitch
-                                        ? theme.surfaceHover
-                                        : theme.pillBg
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(
-                                            isHoveringSwitch && canSwitch
-                                                ? theme.inkSecondary.opacity(0.5)
-                                                : theme.borderCard,
-                                            lineWidth: 1
-                                        )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSwitch)
-                        .opacity(canSwitch ? 1.0 : 0.35)
-                        .onHover { hovering in
-                            isHoveringSwitch = hovering
-                        }
-
-                        Menu {
-                            Button(account.enabled ? "Disable Account" : "Enable Account") {
-                                onToggle(!account.enabled)
-                            }
-                            if account.suspended {
-                                Button("Clear Suspension") {
-                                    onUnsuspend()
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(isHoveringOverflow ? theme.inkStrong : theme.inkSecondary)
-                                .frame(width: 30, height: 30)
-                                .background(isHoveringOverflow ? theme.surfaceHover : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(theme.borderCard, lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .disabled(!isOnline || isBusy)
-                        .opacity(!isOnline || isBusy ? 0.35 : 1.0)
-                        .onHover { hovering in
-                            isHoveringOverflow = hovering
-                        }
-                    }
-                    .padding(.top, 2)
+                    QuotaMeterRow(
+                        label: "Gemini weekly",
+                        bucket: account.bucket(for: "gemini-weekly"),
+                        isCooling: false,
+                        now: now,
+                        theme: theme,
+                        usesCardPalette: true
+                    )
+                    QuotaMeterRow(
+                        label: "Claude/GPT 5h",
+                        bucket: account.bucket(for: "3p-5h"),
+                        isCooling: account.cooldowns?["3p"].map { $0 > now } ?? false,
+                        now: now,
+                        theme: theme,
+                        usesCardPalette: true
+                    )
+                    QuotaMeterRow(
+                        label: "Claude/GPT wk",
+                        bucket: account.bucket(for: "3p-weekly"),
+                        isCooling: false,
+                        now: now,
+                        theme: theme,
+                        usesCardPalette: true
+                    )
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
+                .padding(.top, 2)
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .background(theme.surfaceCard)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isHoveringCard ? theme.borderHover : theme.borderCard,
-                    lineWidth: 1
-                )
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isExpanded ? theme.borderRule : theme.borderCard, lineWidth: 1)
         )
         .opacity(isOnline ? 1.0 : 0.45)
-        .onHover { hovering in
-            isHoveringCard = hovering
-        }
         .contextMenu {
             Button(account.enabled ? "Disable Account" : "Enable Account") {
                 onToggle(!account.enabled)
@@ -942,18 +682,18 @@ private struct BackupAccountRow: View {
     }
 }
 
-private struct GeminiMiniCluster: View {
+private struct GeminiMiniBar: View {
     let label: String
     let bucket: BucketSnapshot?
     let theme: Theme
 
     private var fillFraction: CGFloat {
         guard let bucket else { return 0 }
-        return CGFloat(min(max(bucket.percent, 2), 100)) / 100.0
+        return CGFloat(max(bucket.percent, 2)) / 100.0
     }
 
     private var fillColor: Color {
-        guard let bucket else { return theme.trackBg }
+        guard let bucket else { return theme.meterTrack }
         if bucket.percent <= 15 {
             return theme.statusRed
         }
@@ -963,40 +703,26 @@ private struct GeminiMiniCluster: View {
         return theme.statusGreen
     }
 
-    private var percentText: String {
-        bucket.map { "\($0.percent)%" } ?? "—"
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 2) {
-                Text(label)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(theme.inkSecondary)
-                    .lineLimit(1)
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(theme.inkMeta)
 
-                Spacer(minLength: 2)
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(theme.meterTrack)
+                    .frame(width: 34, height: 4)
 
-                Text(percentText)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.inkPrimary)
-                    .lineLimit(1)
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(fillColor)
+                    .frame(width: 34 * fillFraction, height: 4)
             }
 
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(theme.trackBg)
-
-                    Capsule()
-                        .fill(fillColor)
-                        .frame(width: max(0, proxy.size.width * fillFraction))
-                        .animation(.easeOut(duration: 0.35), value: fillFraction)
-                }
-            }
-            .frame(height: 4)
+            Text(bucket.map { "\($0.percent)%" } ?? "—")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(theme.inkSecondary)
         }
-        .frame(width: 72)
     }
 }
