@@ -1,0 +1,404 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/amryadam/agy-pool/internal/admin"
+	"github.com/amryadam/agy-pool/internal/router"
+	"github.com/amryadam/agy-pool/internal/store"
+)
+
+func TestCLIAccountsOrderEnableDisableRemove(t *testing.T) {
+	t.Parallel()
+
+	var reloadCalls atomic.Int32
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/reload" {
+			reloadCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer adminSrv.Close()
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.Listen.Admin = strings.TrimPrefix(adminSrv.URL, "http://")
+	cfg.Accounts = []store.AccountConfig{
+		{Alias: "alpha", Email: "alpha@example.com", Enabled: true},
+		{Alias: "beta", Email: "beta@example.com", Enabled: true},
+		{Alias: "gamma", Email: "gamma@example.com", Enabled: true},
+	}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	for _, a := range cfg.Accounts {
+		if err := st.SaveToken(a.Alias, store.Token{
+			AccessToken:  "tok-" + a.Alias,
+			TokenType:    "Bearer",
+			RefreshToken: "ref-" + a.Alias,
+			Expiry:       time.Now().UTC().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveToken(%s): %v", a.Alias, err)
+		}
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		deps := cliDeps{
+			stdout:     &stdout,
+			stderr:     &stderr,
+			configDir:  cfgDir,
+			homeDir:    t.TempDir(),
+			httpClient: adminSrv.Client(),
+		}
+		err := run(context.Background(), args, deps)
+		return stdout.String(), err
+	}
+
+	// 1. Reorder accounts: gamma, alpha, beta.
+	if _, err := runCLI("accounts", "order", "gamma", "alpha", "beta"); err != nil {
+		t.Fatalf("accounts order: %v", err)
+	}
+	if err := st.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	gotOrder := st.Config().Accounts
+	if len(gotOrder) != 3 || gotOrder[0].Alias != "gamma" || gotOrder[1].Alias != "alpha" || gotOrder[2].Alias != "beta" {
+		t.Fatalf("order = %+v, want [gamma alpha beta]", gotOrder)
+	}
+
+	// 2. Disable beta.
+	if _, err := runCLI("accounts", "disable", "beta"); err != nil {
+		t.Fatalf("accounts disable: %v", err)
+	}
+	if err := st.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if st.Config().Accounts[2].Enabled {
+		t.Fatalf("expected beta to be disabled")
+	}
+
+	// 3. Re-enable beta.
+	if _, err := runCLI("accounts", "enable", "beta"); err != nil {
+		t.Fatalf("accounts enable: %v", err)
+	}
+	if err := st.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !st.Config().Accounts[2].Enabled {
+		t.Fatalf("expected beta to be enabled")
+	}
+
+	// 4. List accounts.
+	listOut, err := runCLI("accounts", "list")
+	if err != nil {
+		t.Fatalf("accounts list: %v", err)
+	}
+	for _, want := range []string{"gamma", "alpha", "beta", "alpha@example.com"} {
+		if !strings.Contains(listOut, want) {
+			t.Errorf("accounts list missing %q:\n%s", want, listOut)
+		}
+	}
+
+	// 5. Remove alpha and confirm both config and token are deleted.
+	if _, err := runCLI("accounts", "remove", "alpha"); err != nil {
+		t.Fatalf("accounts remove: %v", err)
+	}
+	if err := st.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if len(st.Config().Accounts) != 2 {
+		t.Fatalf("accounts count = %d, want 2", len(st.Config().Accounts))
+	}
+	if _, ok := st.Token("alpha"); ok {
+		t.Fatalf("expected token for alpha to be removed")
+	}
+
+	if got := reloadCalls.Load(); got != 4 {
+		t.Errorf("POST /reload calls = %d, want 4 (order, disable, enable, remove)", got)
+	}
+}
+
+func TestCLIStatusOnlineAndOffline(t *testing.T) {
+	t.Parallel()
+
+	resetAt := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/status" {
+			_ = json.NewEncoder(w).Encode(admin.StatusResponse{
+				OK:         true,
+				ActivePins: 3,
+				Accounts: []router.AccountStatus{
+					{
+						Alias:   "primary",
+						Email:   "primary@example.com",
+						Enabled: true,
+						Cooldowns: map[router.ModelGroup]time.Time{
+							router.Group3P: resetAt,
+						},
+					},
+					{
+						Alias:     "backup",
+						Email:     "backup@example.com",
+						Enabled:   true,
+						Suspended: true,
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer adminSrv.Close()
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.Listen.Admin = strings.TrimPrefix(adminSrv.URL, "http://")
+	cfg.Accounts = []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+	}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = run(context.Background(), []string{"status"}, cliDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		configDir:  cfgDir,
+		homeDir:    t.TempDir(),
+		httpClient: adminSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("status (online): %v", err)
+	}
+	for _, want := range []string{"running", "Active pins: 3", "primary", "3p=", "backup", "suspended"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("online status missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// Stop the admin server and verify offline fallback.
+	adminSrv.Close()
+	stdout.Reset()
+	err = run(context.Background(), []string{"status"}, cliDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		configDir:  cfgDir,
+		homeDir:    t.TempDir(),
+		httpClient: &http.Client{Timeout: 200 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("status (offline): %v", err)
+	}
+	for _, want := range []string{"stopped", "primary", "primary@example.com"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("offline status missing %q:\n%s", want, stdout.String())
+		}
+	}
+}
+
+func TestCLIAccountsCaptureResolvesOAuthAndSaves(t *testing.T) {
+	t.Parallel()
+
+	const (
+		goodClientID     = "123456789012-abcdefghijklmnopqrstuvwxyz012345" + ".apps." + "googleusercontent.com"
+		goodClientSecret = "GOCSPX" + "-1234567890123456789012345678"
+	)
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tokeninfo":
+			_ = json.NewEncoder(w).Encode(map[string]string{"aud": goodClientID})
+		case "/token":
+			_ = r.ParseForm()
+			if r.FormValue("client_id") == goodClientID && r.FormValue("client_secret") == goodClientSecret {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "fresh-access-token",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oauthSrv.Close()
+
+	homeDir := t.TempDir()
+	fakeAgyBin := filepath.Join(homeDir, "fake-agy")
+	if err := os.WriteFile(fakeAgyBin, []byte("junk "+goodClientID+" "+goodClientSecret+" tail"), 0o755); err != nil {
+		t.Fatalf("write fake agy binary: %v", err)
+	}
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.AgyBinary = fakeAgyBin
+	cfg.Listen.Admin = "127.0.0.1:1" // unreachable; capture should still succeed
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	payloadJSON := `{"token":{"access_token":"old-access","token_type":"Bearer","refresh_token":"ref-123","expiry":"2026-12-06T12:00:00Z"},"auth_method":"consumer","id_token_email":"alice@example.com"}`
+	encoded := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(payloadJSON))
+
+	var stdout, stderr bytes.Buffer
+	err = run(context.Background(), []string{"accounts", "capture", "primary"}, cliDeps{
+		stdout:            &stdout,
+		stderr:            &stderr,
+		configDir:         cfgDir,
+		homeDir:           homeDir,
+		httpClient:        oauthSrv.Client(),
+		tokenEndpoint:     oauthSrv.URL + "/token",
+		tokenInfoEndpoint: oauthSrv.URL + "/tokeninfo",
+		readKeychain: func(service, account string) (string, error) {
+			return encoded, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("accounts capture: %v", err)
+	}
+
+	if err := st.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	gotCfg := st.Config()
+	if gotCfg.OAuth.ClientID != goodClientID || gotCfg.OAuth.ClientSecret != goodClientSecret {
+		t.Errorf("OAuth = %+v, want (%s, %s)", gotCfg.OAuth, goodClientID, goodClientSecret)
+	}
+	if len(gotCfg.Accounts) != 1 || gotCfg.Accounts[0].Alias != "primary" || gotCfg.Accounts[0].Email != "alice@example.com" {
+		t.Errorf("Accounts = %+v, want [primary alice@example.com]", gotCfg.Accounts)
+	}
+	tok, ok := st.Token("primary")
+	if !ok || tok.AccessToken != "fresh-access-token" || tok.RefreshToken != "ref-123" {
+		t.Errorf("Token = (%+v, %v), want fresh-access-token / ref-123", tok, ok)
+	}
+}
+
+func TestCLIServiceInstallPrintsPathSnippet(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	err := run(context.Background(), []string{"service", "install"}, cliDeps{
+		stdout:     &stdout,
+		stderr:     &stderr,
+		configDir:  t.TempDir(),
+		homeDir:    homeDir,
+		binaryPath: "/opt/bin/agy-pool",
+		runLaunchctl: func(args ...string) error {
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("service install: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"`) {
+		t.Errorf("service install output missing PATH snippet:\n%s", stdout.String())
+	}
+}
+
+func TestCLIServeStartsAndShutsDownCleanly(t *testing.T) {
+	t.Parallel()
+
+	freeAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen :0: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+
+	cloudAddr := freeAddr()
+	aiAddr := freeAddr()
+	adminAddr := freeAddr()
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.Listen.CloudCode = cloudAddr
+	cfg.Listen.AICode = aiAddr
+	cfg.Listen.Admin = adminAddr
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"serve"}, cliDeps{
+			stdout:    &stdout,
+			stderr:    &stderr,
+			configDir: cfgDir,
+			homeDir:   t.TempDir(),
+		})
+	}()
+
+	// Poll /healthz until the daemon is listening.
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(3 * time.Second)
+	healthy := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + adminAddr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				healthy = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !healthy {
+		cancel()
+		t.Fatalf("daemon did not become healthy on %s (serve err=%v)", adminAddr, <-done)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not shut down within 5s")
+	}
+}

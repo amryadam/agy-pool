@@ -1,0 +1,75 @@
+# agy-pool
+
+`agy-pool` is a standalone, zero-dependency Go reverse proxy and account pool manager for the Antigravity terminal CLI (`agy`).
+It lets users with multiple personal Google AI Pro subscriptions pool quota across accounts without restarting running interactive `agy` sessions or unattended `agy -p` automation jobs.
+
+## Purpose
+
+Existing account switchers replace the active macOS Keychain entry and terminate running `agy` processes, interrupting active conversations and automated runs.
+`agy-pool` sits on loopback HTTP in front of `agy`'s upstream Google endpoints and swaps `Authorization: Bearer` tokens transparently per request:
+
+- **Cloud Code proxy (`127.0.0.1:8317`)** forwards to `https://daily-cloudcode-pa.googleapis.com`.
+- **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com`.
+- **Admin API (`127.0.0.1:8319`)** serves `/healthz`, `/status`, and `/reload` on loopback.
+
+Requests use fill-first account selection with per-conversation (`cascade_id`) stickiness, independent per-group (`gemini` vs `3p`) cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.
+
+## Disclaimer
+
+> **Terms of Service Notice:** Pooling multiple personal Google AI Pro entitlements may violate Google's Antigravity Terms of Service and carries a risk of account suspension (`403 TOS_VIOLATION`).
+> You must supply your own locally installed `agy` binary and your own accounts.
+> This repository contains no OAuth client IDs, client secrets, or account credentials.
+> Use at your own risk.
+
+## Setup
+
+### Requirements
+
+- Go 1.24 or later (to build from source)
+- macOS with the `agy` CLI installed (default path: `~/.local/bin/agy`)
+
+### Build and Install
+
+```shell
+go build -o dist/agy-pool ./cmd/agy-pool
+```
+
+State and credentials are stored under `~/.config/agy-pool/` (directory mode `0700`, `config.json` and `tokens.json` mode `0600`).
+
+### Quick Start
+
+1. Sign in to `agy` with your first account, then capture it into the pool:
+
+```shell
+agy-pool accounts capture primary
+```
+
+2. Repeat for additional accounts after signing in with each one in `agy`:
+
+```shell
+agy-pool accounts capture secondary
+```
+
+3. Install the `launchd` LaunchAgent and the fail-open `agy` wrapper shim:
+
+```shell
+agy-pool service install
+```
+
+4. Ensure `~/.local/share/agy-pool/bin` appears before `~/.local/bin` in your `PATH` so `agy` routes through `agy-pool` when the daemon is running and falls back directly to Google when stopped.
+
+## CLI Commands
+
+```shell
+agy-pool serve                             # Run both proxies and local admin API (used by launchd)
+agy-pool status                            # Show daemon health, accounts in priority order, cooldowns, active pins
+agy-pool accounts capture <alias>          # Capture currently signed-in agy account from macOS Keychain
+agy-pool accounts list                     # List configured accounts and auth status
+agy-pool accounts order <a1> <a2> ...      # Set fill-first priority order
+agy-pool accounts enable <alias>           # Re-include an account in routing
+agy-pool accounts disable <alias>          # Temporarily exclude an account from routing
+agy-pool accounts remove <alias>           # Remove an account and its stored tokens
+agy-pool service install                   # Install launchd LaunchAgent and fail-open wrapper shim
+agy-pool service uninstall                 # Remove launchd LaunchAgent and wrapper shim
+agy-pool service restart                   # Restart the launchd LaunchAgent
+```

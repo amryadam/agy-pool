@@ -1,0 +1,8 @@
+.worktrees/
+.superpowers/
+*.log
+config.json
+tokens.json
+dist/
+.env
+/agy-pool

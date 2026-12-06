@@ -1,0 +1,453 @@
+// Package router implements fill-first account routing, per-group cooldowns,
+// 24h TTL conversation pinning, and failover UUIDv4 ID remapping.
+package router
+
+import (
+	"crypto/rand"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/amryadam/agy-pool/internal/store"
+)
+
+// ModelGroup identifies a quota bucket family.
+type ModelGroup string
+
+const (
+	// GroupGemini covers Gemini and default/unspecified models.
+	GroupGemini ModelGroup = "gemini"
+	// Group3P covers third-party models such as Claude and GPT.
+	Group3P ModelGroup = "3p"
+
+	pinTTL = 24 * time.Hour
+)
+
+// RemappedIDs holds freshly generated RFC 4122 UUIDv4 identifiers assigned to a
+// conversation after failover so no conversation ID is shared across accounts.
+type RemappedIDs struct {
+	CascadeID    string
+	TrajectoryID string
+	SessionID    string
+}
+
+// RouteDecision is the result of selecting an account for a request.
+type RouteDecision struct {
+	Alias string
+	Remap *RemappedIDs // nil on initial account; non-nil after failover
+}
+
+// AccountStatus summarizes the current routing state of a configured account.
+type AccountStatus struct {
+	Alias     string                   `json:"alias"`
+	Email     string                   `json:"email"`
+	Enabled   bool                     `json:"enabled"`
+	Suspended bool                     `json:"suspended"`
+	AuthError bool                     `json:"auth_error"`
+	Cooldowns map[ModelGroup]time.Time `json:"cooldowns,omitempty"`
+}
+
+type pinEntry struct {
+	alias    string
+	remap    *RemappedIDs
+	lastUsed time.Time
+}
+
+// Router manages fill-first account selection, conversation stickiness,
+// per-(account, group) cooldowns, suspension/auth-error quarantine, and
+// failover ID remapping.
+//
+//     Select(cascadeID, group)
+//       -> prune expired 24h pins
+//       -> pinned & eligible -> touch lastUsed -> return pin
+//       -> otherwise pick first eligible account in priority order
+//            |-- pinned on another account -> new UUIDv4 remap
+//            +-- fresh conversation -> nil remap (untouched raw IDs)
+//
+// Locking: mu guards all mutable routing state; callers receive value copies.
+type Router struct {
+	mu        sync.Mutex
+	accounts  []store.AccountConfig
+	pins      map[string]*pinEntry
+	cooldowns map[string]map[ModelGroup]time.Time
+	suspended map[string]bool
+	authErr   map[string]bool
+	now       func() time.Time
+}
+
+// New constructs a Router with the given priority-ordered accounts and clock.
+// If now is nil, time.Now is used.
+func New(accounts []store.AccountConfig, now func() time.Time) *Router {
+	if now == nil {
+		now = time.Now
+	}
+	return &Router{
+		accounts:  slices.Clone(accounts),
+		pins:      make(map[string]*pinEntry),
+		cooldowns: make(map[string]map[ModelGroup]time.Time),
+		suspended: make(map[string]bool),
+		authErr:   make(map[string]bool),
+		now:       now,
+	}
+}
+
+// ClassifyModel maps a model name to its quota group.
+//
+// Examples: "claude-opus-5-5" -> Group3P, "gpt-5" -> Group3P, "gemini-2.5-pro" -> GroupGemini.
+func ClassifyModel(model string) ModelGroup {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.Contains(m, "claude") || strings.Contains(m, "gpt") {
+		return Group3P
+	}
+	return GroupGemini
+}
+
+// UpdateAccounts replaces the configured priority-ordered account list.
+func (r *Router) UpdateAccounts(accounts []store.AccountConfig) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.accounts = slices.Clone(accounts)
+}
+
+// Select chooses an eligible account for the given conversation and model group.
+// Empty cascadeIDs route fill-first without creating a pin entry.
+func (r *Router) Select(cascadeID string, group ModelGroup) (RouteDecision, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+
+	if cascadeID != "" {
+		if pin, ok := r.pins[cascadeID]; ok {
+			if r.isEligibleAliasLocked(pin.alias, group, now) {
+				pin.lastUsed = now
+				return RouteDecision{
+					Alias: pin.alias,
+					Remap: cloneRemap(pin.remap),
+				}, true
+			}
+			// Pinned account is no longer eligible; move to next available account
+			// with fresh remapped IDs so the original cascade_id is never shared.
+			nextAlias, ok := r.pickFirstEligibleLocked(group, now, "")
+			if !ok {
+				return RouteDecision{}, false
+			}
+			remap := newRemappedIDs()
+			pin.alias = nextAlias
+			pin.remap = remap
+			pin.lastUsed = now
+			return RouteDecision{
+				Alias: nextAlias,
+				Remap: cloneRemap(remap),
+			}, true
+		}
+	}
+
+	alias, ok := r.pickFirstEligibleLocked(group, now, "")
+	if !ok {
+		return RouteDecision{}, false
+	}
+
+	if cascadeID != "" {
+		r.pins[cascadeID] = &pinEntry{
+			alias:    alias,
+			remap:    nil,
+			lastUsed: now,
+		}
+	}
+	return RouteDecision{Alias: alias, Remap: nil}, true
+}
+
+// SelectEarliestCooldown chooses the enabled, non-suspended, non-auth-error
+// account with the earliest cooldown for group when no account is immediately
+// eligible. For pinned conversations, it preserves the existing Remap when
+// staying on the same account and generates a fresh UUIDv4 Remap when moving
+// to a different account.
+func (r *Router) SelectEarliestCooldown(cascadeID string, group ModelGroup) (RouteDecision, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+
+	var (
+		bestAlias string
+		bestTime  time.Time
+	)
+	for _, acct := range r.accounts {
+		if !acct.Enabled || r.suspended[acct.Alias] || r.authErr[acct.Alias] {
+			continue
+		}
+		if !r.isCoolingDownLocked(acct.Alias, group, now) {
+			bestAlias = acct.Alias
+			break
+		}
+		until := r.cooldowns[acct.Alias][group]
+		if bestAlias == "" || until.Before(bestTime) {
+			bestAlias = acct.Alias
+			bestTime = until
+		}
+	}
+	if bestAlias == "" {
+		return RouteDecision{}, false
+	}
+
+	if cascadeID == "" {
+		return RouteDecision{Alias: bestAlias, Remap: nil}, true
+	}
+
+	if pin, ok := r.pins[cascadeID]; ok {
+		if pin.alias == bestAlias {
+			pin.lastUsed = now
+			return RouteDecision{
+				Alias: pin.alias,
+				Remap: cloneRemap(pin.remap),
+			}, true
+		}
+		remap := newRemappedIDs()
+		pin.alias = bestAlias
+		pin.remap = remap
+		pin.lastUsed = now
+		return RouteDecision{
+			Alias: bestAlias,
+			Remap: cloneRemap(remap),
+		}, true
+	}
+
+	r.pins[cascadeID] = &pinEntry{
+		alias:    bestAlias,
+		remap:    nil,
+		lastUsed: now,
+	}
+	return RouteDecision{Alias: bestAlias, Remap: nil}, true
+}
+
+// MarkCooldown puts (alias, group) into cooldown until the specified time.
+func (r *Router) MarkCooldown(alias string, group ModelGroup, until time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setCooldownLocked(alias, group, until, r.now())
+}
+
+// MarkSuspended quarantines an account across all model groups until cleared.
+func (r *Router) MarkSuspended(alias string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.suspended[alias] = true
+}
+
+// ClearSuspended removes the suspension quarantine from an account.
+func (r *Router) ClearSuspended(alias string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.suspended, alias)
+}
+
+// MarkAuthError records or clears an authentication error for an account.
+// Accounts with auth_error=true are skipped during routing.
+func (r *Router) MarkAuthError(alias string, hasErr bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if hasErr {
+		r.authErr[alias] = true
+		return
+	}
+	delete(r.authErr, alias)
+}
+
+// Failover marks (failedAlias, group) in cooldown until until, selects the next
+// eligible fill-first account (excluding failedAlias), and for non-empty
+// cascadeIDs generates a fresh UUIDv4 tuple bound to the new account.
+// If cascadeID has already been moved to a different eligible account by a
+// concurrent failover, that existing pin and Remap are reused.
+func (r *Router) Failover(cascadeID string, failedAlias string, group ModelGroup, until time.Time) (RouteDecision, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+	r.setCooldownLocked(failedAlias, group, until, now)
+
+	if cascadeID != "" {
+		if pin, ok := r.pins[cascadeID]; ok && pin.alias != failedAlias && r.isEligibleAliasLocked(pin.alias, group, now) {
+			pin.lastUsed = now
+			return RouteDecision{
+				Alias: pin.alias,
+				Remap: cloneRemap(pin.remap),
+			}, true
+		}
+	}
+
+	nextAlias, ok := r.pickFirstEligibleLocked(group, now, failedAlias)
+	if !ok {
+		return RouteDecision{}, false
+	}
+
+	if cascadeID == "" {
+		return RouteDecision{Alias: nextAlias, Remap: nil}, true
+	}
+
+	remap := newRemappedIDs()
+	r.pins[cascadeID] = &pinEntry{
+		alias:    nextAlias,
+		remap:    remap,
+		lastUsed: now,
+	}
+	return RouteDecision{
+		Alias: nextAlias,
+		Remap: cloneRemap(remap),
+	}, true
+}
+
+// Snapshot returns the current status of all configured accounts (in priority
+// order) along with the count of active (non-expired) conversation pins.
+func (r *Router) Snapshot() ([]AccountStatus, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+
+	statuses := make([]AccountStatus, 0, len(r.accounts))
+	for _, acct := range r.accounts {
+		var activeCooldowns map[ModelGroup]time.Time
+		if cds, ok := r.cooldowns[acct.Alias]; ok {
+			for grp, until := range cds {
+				if until.After(now) {
+					if activeCooldowns == nil {
+						activeCooldowns = make(map[ModelGroup]time.Time)
+					}
+					activeCooldowns[grp] = until
+				} else {
+					delete(cds, grp)
+				}
+			}
+			if len(cds) == 0 {
+				delete(r.cooldowns, acct.Alias)
+			}
+		}
+
+		statuses = append(statuses, AccountStatus{
+			Alias:     acct.Alias,
+			Email:     acct.Email,
+			Enabled:   acct.Enabled,
+			Suspended: r.suspended[acct.Alias],
+			AuthError: r.authErr[acct.Alias],
+			Cooldowns: activeCooldowns,
+		})
+	}
+	return statuses, len(r.pins)
+}
+
+func (r *Router) setCooldownLocked(alias string, group ModelGroup, until time.Time, now time.Time) {
+	if !until.After(now) {
+		if cds, ok := r.cooldowns[alias]; ok {
+			delete(cds, group)
+			if len(cds) == 0 {
+				delete(r.cooldowns, alias)
+			}
+		}
+		return
+	}
+	cds, ok := r.cooldowns[alias]
+	if !ok {
+		cds = make(map[ModelGroup]time.Time)
+		r.cooldowns[alias] = cds
+	}
+	cds[group] = until
+}
+
+func (r *Router) isCoolingDownLocked(alias string, group ModelGroup, now time.Time) bool {
+	cds, ok := r.cooldowns[alias]
+	if !ok {
+		return false
+	}
+	until, ok := cds[group]
+	if !ok {
+		return false
+	}
+	if until.After(now) {
+		return true
+	}
+	delete(cds, group)
+	if len(cds) == 0 {
+		delete(r.cooldowns, alias)
+	}
+	return false
+}
+
+func (r *Router) isEligibleAccountLocked(acct store.AccountConfig, group ModelGroup, now time.Time) bool {
+	if !acct.Enabled {
+		return false
+	}
+	if r.suspended[acct.Alias] {
+		return false
+	}
+	if r.authErr[acct.Alias] {
+		return false
+	}
+	if r.isCoolingDownLocked(acct.Alias, group, now) {
+		return false
+	}
+	return true
+}
+
+func (r *Router) isEligibleAliasLocked(alias string, group ModelGroup, now time.Time) bool {
+	for _, acct := range r.accounts {
+		if acct.Alias == alias {
+			return r.isEligibleAccountLocked(acct, group, now)
+		}
+	}
+	return false
+}
+
+func (r *Router) pickFirstEligibleLocked(group ModelGroup, now time.Time, excludeAlias string) (string, bool) {
+	for _, acct := range r.accounts {
+		if excludeAlias != "" && acct.Alias == excludeAlias {
+			continue
+		}
+		if r.isEligibleAccountLocked(acct, group, now) {
+			return acct.Alias, true
+		}
+	}
+	return "", false
+}
+
+func (r *Router) evictExpiredPinsLocked(now time.Time) {
+	for id, pin := range r.pins {
+		if now.Sub(pin.lastUsed) > pinTTL {
+			delete(r.pins, id)
+		}
+	}
+}
+
+func newRemappedIDs() *RemappedIDs {
+	return &RemappedIDs{
+		CascadeID:    newUUIDv4(),
+		TrajectoryID: newUUIDv4(),
+		SessionID:    newUUIDv4(),
+	}
+}
+
+func cloneRemap(in *RemappedIDs) *RemappedIDs {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("router: crypto/rand read failed: %v", err))
+	}
+	// Set version 4 (0100xxxx) and RFC 4122 variant (10xxxxxx).
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
