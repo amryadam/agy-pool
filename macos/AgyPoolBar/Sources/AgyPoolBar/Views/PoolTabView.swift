@@ -317,7 +317,7 @@ private struct ActiveAccountHeroCard: View {
                 account: account,
                 now: now,
                 theme: theme,
-                usesCardPalette: false
+                usesCardPalette: !theme.isDark
             )
         }
         .padding(.vertical, 13)

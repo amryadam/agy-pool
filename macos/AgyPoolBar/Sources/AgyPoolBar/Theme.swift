@@ -47,26 +47,26 @@ struct Theme: Sendable {
     var surfaceButton: Color { pillBg }
     var surfaceButtonHover: Color { surfaceHover }
 
-    // Terminal Log Window (Juice v2 dark terminal aesthetic)
-    var logBg: Color { Color(hex: 0x0B0B0C) }
-    var logHeadTop: Color { Color(hex: 0x171717) }
-    var logHeadBottom: Color { Color(hex: 0x0B0B0C) }
-    var logBorder: Color { Color(hex: 0x2A2A2A) }
-    var logTitle: Color { Color(hex: 0xE2E8F0) }
-    var logText: Color { Color(hex: 0xB6B6B6) }
-    var logTimestamp: Color { Color(hex: 0x6E6E73) }
-    var logMeta: Color { Color(hex: 0x94A3B8) }
+    // Log Window (matches active Dark/Light appearance with no dark panels in Light mode)
+    var logBg: Color { isDark ? Color(hex: 0x0B0B0C) : Color(hex: 0xFFFFFF) }
+    var logHeadTop: Color { isDark ? Color(hex: 0x171717) : Color(hex: 0xF8F8FA) }
+    var logHeadBottom: Color { isDark ? Color(hex: 0x0B0B0C) : Color(hex: 0xF1F1F4) }
+    var logBorder: Color { isDark ? Color(hex: 0x2A2A2A) : Color(hex: 0xE2E2E6) }
+    var logTitle: Color { isDark ? Color(hex: 0xE2E8F0) : Color(hex: 0x111111) }
+    var logText: Color { isDark ? Color(hex: 0xB6B6B6) : Color(hex: 0x333338) }
+    var logTimestamp: Color { isDark ? Color(hex: 0x6E6E73) : Color(hex: 0x6E6E73) }
+    var logMeta: Color { isDark ? Color(hex: 0x94A3B8) : Color(hex: 0x66666B) }
 
-    // Active Hero Card (always inverted dark in both Dark and Light modes)
-    var activeHeroBg: Color { Color(hex: 0x0D0D0D) }
-    var activeHeroBorder: Color { Color(hex: 0x262626) }
+    // Active Hero Card (pure white card in Light mode, pitch dark in Dark mode)
+    var activeHeroBg: Color { isDark ? Color(hex: 0x0D0D0D) : Color(hex: 0xFFFFFF) }
+    var activeHeroBorder: Color { isDark ? Color(hex: 0x262626) : Color(hex: 0xD1D1D6) }
     var activeCardBackground: Color { activeHeroBg }
-    var activeCardInk: Color { Color(hex: 0xFFFFFF) }
-    var activeCardText: Color { Color(hex: 0xF4F4F4) }
-    var activeCardLabel: Color { Color(hex: 0xA3A3A3) }
-    var activeCardMuted: Color { Color(hex: 0x888888) }
-    var activeCardReset: Color { Color(hex: 0x737373) }
-    var activeCardTrack: Color { Color.white.opacity(0.12) }
+    var activeCardInk: Color { isDark ? Color(hex: 0xFFFFFF) : Color(hex: 0x111111) }
+    var activeCardText: Color { isDark ? Color(hex: 0xF4F4F4) : Color(hex: 0x111111) }
+    var activeCardLabel: Color { isDark ? Color(hex: 0xA3A3A3) : Color(hex: 0x55555A) }
+    var activeCardMuted: Color { isDark ? Color(hex: 0x888888) : Color(hex: 0x6E6E73) }
+    var activeCardReset: Color { isDark ? Color(hex: 0x737373) : Color(hex: 0x8E8E93) }
+    var activeCardTrack: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08) }
 
     // Borders
     var borderCard: Color { isDark ? Color(hex: 0x222222) : Color(hex: 0xE2E2E6) }
@@ -83,8 +83,8 @@ struct Theme: Sendable {
     var inkMeta: Color { isDark ? Color(hex: 0x6E6E73) : Color(hex: 0x8E8E93) }
     var meterTrack: Color { trackBg }
 
-    // Semantic status colors (both modes)
-    var statusGreen: Color { Color(hex: 0x4ADE80) }
+    // Semantic status colors (crisp contrast on both Dark and Light surfaces)
+    var statusGreen: Color { isDark ? Color(hex: 0x4ADE80) : Color(hex: 0x16A34A) }
     var statusAmber: Color { Color(hex: 0xD9770F) }
     var statusRed: Color { Color(hex: 0xDC2626) }
 }
