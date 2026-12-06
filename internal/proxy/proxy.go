@@ -16,7 +16,9 @@ import (
 	"net/textproto"
 	"net/url"
 	"strings"
+	"time"
 
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/oauth"
 	"github.com/amryadam/agy-pool/internal/quota"
 	"github.com/amryadam/agy-pool/internal/router"
@@ -44,6 +46,7 @@ type Config struct {
 	Router            *router.Router
 	Tokens            *oauth.TokenManager
 	Quota             *quota.Client
+	Events            *events.Log       // optional; nil disables event logging
 	Transport         http.RoundTripper // optional; defaults to http.DefaultTransport
 }
 
@@ -70,6 +73,7 @@ type Server struct {
 	router       *router.Router
 	tokens       *oauth.TokenManager
 	quota        *quota.Client
+	events       *events.Log
 	transport    http.RoundTripper
 }
 
@@ -117,6 +121,7 @@ func New(cfg Config) (*Server, error) {
 		router:       cfg.Router,
 		tokens:       cfg.Tokens,
 		quota:        qc,
+		events:       cfg.Events,
 		transport:    transport,
 	}, nil
 }
@@ -145,6 +150,10 @@ type bufferedRequest struct {
 }
 
 func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, upstream *url.URL) {
+	if s.quota != nil {
+		s.quota.ObserveUserAgent(r.Header.Get("User-Agent"))
+	}
+
 	// 1. Read up to MaxBufferBytes+1 to decide buffered replay vs streaming pass-through.
 	reqData, err := readIncomingBody(r)
 	if err != nil {
@@ -303,6 +312,11 @@ func (s *Server) handle403(w http.ResponseWriter, r *http.Request, resp *http.Re
 	}
 	if bytes.Contains(body, []byte("TOS_VIOLATION")) {
 		s.router.MarkSuspended(alias)
+		s.recordEvent(events.Event{
+			Type:   "suspended",
+			Alias:  alias,
+			Reason: "403_TOS_VIOLATION",
+		})
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -329,11 +343,28 @@ func (s *Server) handle429(
 	if reqData.canRetry {
 		next, ok := s.router.Failover(reqData.cascadeID, decision.Alias, reqData.group, resetTime)
 		if ok && !tried[next.Alias] {
+			s.recordEvent(events.Event{
+				Type:      "failover",
+				From:      decision.Alias,
+				To:        next.Alias,
+				Group:     string(reqData.group),
+				Reason:    "429",
+				ResetTime: resetTime.UTC().Format(time.RFC3339),
+				PinsMoved: 1,
+			})
 			return next, true
 		}
 	} else {
 		s.router.MarkCooldown(decision.Alias, reqData.group, resetTime)
 	}
+
+	s.recordEvent(events.Event{
+		Type:      "cooldown",
+		Alias:     decision.Alias,
+		Group:     string(reqData.group),
+		Reason:    "429",
+		ResetTime: resetTime.UTC().Format(time.RFC3339),
+	})
 
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -377,11 +408,27 @@ func (s *Server) handleSSE(
 					if reqData.canRetry {
 						next, ok := s.router.Failover(reqData.cascadeID, decision.Alias, reqData.group, resetTime)
 						if ok && !tried[next.Alias] {
+							s.recordEvent(events.Event{
+								Type:      "failover",
+								From:      decision.Alias,
+								To:        next.Alias,
+								Group:     string(reqData.group),
+								Reason:    "RESOURCE_EXHAUSTED",
+								ResetTime: resetTime.UTC().Format(time.RFC3339),
+								PinsMoved: 1,
+							})
 							return next, true
 						}
 					} else {
 						s.router.MarkCooldown(decision.Alias, reqData.group, resetTime)
 					}
+					s.recordEvent(events.Event{
+						Type:      "cooldown",
+						Alias:     decision.Alias,
+						Group:     string(reqData.group),
+						Reason:    "RESOURCE_EXHAUSTED",
+						ResetTime: resetTime.UTC().Format(time.RFC3339),
+					})
 				}
 				break
 			}
@@ -422,6 +469,12 @@ func (s *Server) handleSSE(
 		if err != nil {
 			return router.RouteDecision{}, false
 		}
+	}
+}
+
+func (s *Server) recordEvent(ev events.Event) {
+	if s.events != nil {
+		s.events.Record(ev)
 	}
 }
 

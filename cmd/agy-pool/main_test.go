@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -147,20 +148,24 @@ func TestCLIStatusOnlineAndOffline(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(admin.StatusResponse{
 				OK:         true,
 				ActivePins: 3,
-				Accounts: []router.AccountStatus{
+				Accounts: []admin.AccountStatusView{
 					{
-						Alias:   "primary",
-						Email:   "primary@example.com",
-						Enabled: true,
-						Cooldowns: map[router.ModelGroup]time.Time{
-							router.Group3P: resetAt,
+						AccountStatus: router.AccountStatus{
+							Alias:   "primary",
+							Email:   "primary@example.com",
+							Enabled: true,
+							Cooldowns: map[router.ModelGroup]time.Time{
+								router.Group3P: resetAt,
+							},
 						},
 					},
 					{
-						Alias:     "backup",
-						Email:     "backup@example.com",
-						Enabled:   true,
-						Suspended: true,
+						AccountStatus: router.AccountStatus{
+							Alias:     "backup",
+							Email:     "backup@example.com",
+							Enabled:   true,
+							Suspended: true,
+						},
 					},
 				},
 			})
@@ -400,5 +405,36 @@ func TestCLIServeStartsAndShutsDownCleanly(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not shut down within 5s")
+	}
+}
+
+func TestParseAgyVersionAndColdStartUserAgent(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"agy version 1.2.3\n", "1.2.3", true},
+		{"antigravity v0.9.14-rc.1 (abc123)\n", "0.9.14-rc.1", true},
+		{"no version here", "", false},
+	} {
+		got, ok := parseAgyVersion(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("parseAgyVersion(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "fake-agy")
+	script := "#!/bin/sh\necho 'agy version 2.4.6'\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy script: %v", err)
+	}
+
+	gotUA := detectAgyUserAgent(context.Background(), fakeBin)
+	wantUA := "antigravity/cli/2.4.6 (" + runtime.GOOS + "; " + runtime.GOARCH + "; auth_method=consumer)"
+	if gotUA != wantUA {
+		t.Errorf("detectAgyUserAgent = %q, want %q", gotUA, wantUA)
 	}
 }

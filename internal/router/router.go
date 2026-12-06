@@ -4,6 +4,7 @@ package router
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +12,17 @@ import (
 	"time"
 
 	"github.com/amryadam/agy-pool/internal/store"
+)
+
+var (
+	// ErrAccountNotFound is returned when an operation targets an unknown alias.
+	ErrAccountNotFound = errors.New("router: account not found")
+	// ErrAccountDisabled is returned when switching to a disabled account.
+	ErrAccountDisabled = errors.New("router: account is disabled")
+	// ErrAccountSuspended is returned when switching to a suspended account.
+	ErrAccountSuspended = errors.New("router: account is suspended")
+	// ErrAccountAuthError is returned when switching to an account with an auth error.
+	ErrAccountAuthError = errors.New("router: account has auth error")
 )
 
 // ModelGroup identifies a quota bucket family.
@@ -109,6 +121,64 @@ func (r *Router) UpdateAccounts(accounts []store.AccountConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.accounts = slices.Clone(accounts)
+}
+
+// SwitchAll promotes alias to priority index 0, clears any active cooldowns on
+// alias, and re-pins every active conversation currently pinned on another
+// account onto alias with a fresh UUIDv4 tuple.
+//
+// Rejects unknown aliases with ErrAccountNotFound and ineligible targets with
+// ErrAccountDisabled, ErrAccountSuspended, or ErrAccountAuthError without
+// mutating routing state.
+func (r *Router) SwitchAll(alias string) (prevPrimary string, pinsMoved int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+
+	// 1. Validate that alias exists and is eligible to receive traffic.
+	targetIdx := -1
+	for i, acct := range r.accounts {
+		if acct.Alias == alias {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return "", 0, fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+	}
+	if !r.accounts[targetIdx].Enabled {
+		return "", 0, fmt.Errorf("%w: %q", ErrAccountDisabled, alias)
+	}
+	if r.suspended[alias] {
+		return "", 0, fmt.Errorf("%w: %q", ErrAccountSuspended, alias)
+	}
+	if r.authErr[alias] {
+		return "", 0, fmt.Errorf("%w: %q", ErrAccountAuthError, alias)
+	}
+
+	// 2. Promote alias to priority index 0, preserving relative order of others.
+	prevPrimary = r.accounts[0].Alias
+	if targetIdx > 0 {
+		target := r.accounts[targetIdx]
+		copy(r.accounts[1:targetIdx+1], r.accounts[0:targetIdx])
+		r.accounts[0] = target
+	}
+
+	// 3. Clear active cooldowns on alias and re-pin conversations from other accounts.
+	delete(r.cooldowns, alias)
+	for _, pin := range r.pins {
+		if pin.alias == alias {
+			continue
+		}
+		pin.alias = alias
+		pin.remap = newRemappedIDs()
+		pin.lastUsed = now
+		pinsMoved++
+	}
+
+	return prevPrimary, pinsMoved, nil
 }
 
 // Select chooses an eligible account for the given conversation and model group.

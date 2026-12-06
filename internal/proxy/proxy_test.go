@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/oauth"
 	"github.com/amryadam/agy-pool/internal/proxy"
 	"github.com/amryadam/agy-pool/internal/quota"
@@ -812,5 +813,134 @@ func TestPatchRemappedIDsNullLabelsDoesNotPanic(t *testing.T) {
 	}
 	if !bytes.Equal(got, raw) {
 		t.Fatalf("PatchRemappedIDs() = %s, want untouched %s", string(got), string(raw))
+	}
+}
+
+func TestProxyEmitsFailoverCooldownSuspendedAndObservesUA(t *testing.T) {
+	const wantUA = "antigravity/cli/3.2.1 (darwin; arm64; auth_method=consumer)"
+	var lastQuotaUA atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1internal:retrieveUserQuotaSummary" {
+			lastQuotaUA.Store(r.Header.Get("User-Agent"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":"2026-12-06T15:00:00Z"}]}]}`))
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+		case "Bearer tok-b":
+			if r.URL.Path == "/trigger-tos" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"TOS_VIOLATION"}`))
+				return
+			}
+			if r.URL.Path == "/trigger-all-429" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer upstream.Close()
+
+	accounts := []store.AccountConfig{
+		{Alias: "acct-a", Email: "a@example.com", Enabled: true},
+		{Alias: "acct-b", Email: "b@example.com", Enabled: true},
+	}
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.Accounts = accounts
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	_ = st.SaveToken("acct-a", validToken("tok-a", "ref-a"))
+	_ = st.SaveToken("acct-b", validToken("tok-b", "ref-b"))
+
+	rt := router.New(accounts, nil)
+	tm := oauth.NewManager(st, upstream.URL, upstream.Client())
+	qc := quota.NewClient(upstream.URL, upstream.Client())
+	evLog := events.NewLog(nil, 20, nil)
+
+	srv, err := proxy.New(proxy.Config{
+		CloudCodeUpstream: upstream.URL,
+		AICodeUpstream:    upstream.URL,
+		Router:            rt,
+		Tokens:            tm,
+		Quota:             qc,
+		Events:            evLog,
+	})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+
+	proxySrv := httptest.NewServer(srv.CloudCodeHandler())
+	defer proxySrv.Close()
+
+	// 1. 429 on acct-a fails over to acct-b -> emits failover event and observes UA.
+	req1, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1internal:generate", strings.NewReader(`{"model":"gemini-2.5-pro","request":{"labels":{"cascade_id":"c-1"}}}`))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("User-Agent", wantUA)
+	resp1, err := proxySrv.Client().Do(req1)
+	if err != nil {
+		t.Fatalf("req1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("req1 status = %d, want 200", resp1.StatusCode)
+	}
+
+	// Verify FetchSummary without explicit UA reuses observed UA from proxied request.
+	if _, err := qc.FetchSummary(context.Background(), "acct-b", "tok-b", ""); err != nil {
+		t.Fatalf("FetchSummary: %v", err)
+	}
+	if got, _ := lastQuotaUA.Load().(string); got != wantUA {
+		t.Errorf("observed quota User-Agent = %q, want %q", got, wantUA)
+	}
+
+	// 2. 429 on acct-b when acct-a is in cooldown -> emits cooldown event.
+	req2, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/trigger-all-429", strings.NewReader(`{"model":"gemini-2.5-pro","request":{"labels":{"cascade_id":"c-1"}}}`))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := proxySrv.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("req2: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("req2 status = %d, want 429", resp2.StatusCode)
+	}
+
+	// 3. 403 TOS_VIOLATION on acct-b -> emits suspended event.
+	rt.MarkCooldown("acct-b", router.GroupGemini, time.Now().Add(-time.Second))
+	req3, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/trigger-tos", strings.NewReader(`{"model":"gemini-2.5-pro","request":{"labels":{"cascade_id":"c-1"}}}`))
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := proxySrv.Client().Do(req3)
+	if err != nil {
+		t.Fatalf("req3: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("req3 status = %d, want 403", resp3.StatusCode)
+	}
+
+	recent := evLog.Recent(10)
+	if len(recent) != 3 {
+		t.Fatalf("len(events) = %d, want 3: %+v", len(recent), recent)
+	}
+	if recent[0].Type != "suspended" || recent[0].Alias != "acct-b" || recent[0].Reason != "403_TOS_VIOLATION" {
+		t.Errorf("events[0] = %+v, want suspended acct-b", recent[0])
+	}
+	if recent[1].Type != "cooldown" || recent[1].Alias != "acct-b" || recent[1].Reason != "429" {
+		t.Errorf("events[1] = %+v, want cooldown acct-b", recent[1])
+	}
+	if recent[2].Type != "failover" || recent[2].From != "acct-a" || recent[2].To != "acct-b" || recent[2].PinsMoved != 1 {
+		t.Errorf("events[2] = %+v, want failover acct-a->acct-b", recent[2])
 	}
 }

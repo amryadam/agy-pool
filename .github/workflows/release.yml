@@ -43,3 +43,26 @@ jobs:
             dist/agy-pool_*.tar.gz
             dist/checksums.txt
           generate_release_notes: true
+
+  macos-menubar:
+    needs: release
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and package AgyPoolBar.app
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          ./macos/AgyPoolBar/scripts/bundle-app.sh dist/AgyPoolBar.app "${VERSION}"
+          ZIP_NAME="AgyPoolBar_${VERSION}_darwin_arm64.zip"
+          ditto -c -k --keepParent dist/AgyPoolBar.app "dist/${ZIP_NAME}"
+          (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+
+      - name: Attach AgyPoolBar to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/AgyPoolBar_*_darwin_arm64.zip
+            dist/AgyPoolBar_*_darwin_arm64.zip.sha256

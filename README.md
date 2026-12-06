@@ -73,3 +73,22 @@ agy-pool service install                   # Install launchd LaunchAgent and fai
 agy-pool service uninstall                 # Remove launchd LaunchAgent and wrapper shim
 agy-pool service restart                   # Restart the launchd LaunchAgent
 ```
+
+## Menu Bar App (`AgyPoolBar`)
+
+`AgyPoolBar.app` is a native macOS 14+ SwiftUI menu bar companion app that polls the local `agy-pool` admin API (`127.0.0.1:8319`).
+It displays the active primary account with live quota meters, lets you immediately switch accounts or toggle/unsuspend backup accounts, shows the recent switch and event feed, and provides quick daemon actions (config reload, config/log shortcuts, and Launch at Login).
+
+### Build and Install `AgyPoolBar.app`
+
+```shell
+./macos/AgyPoolBar/scripts/bundle-app.sh /Applications/AgyPoolBar.app
+open /Applications/AgyPoolBar.app
+```
+
+Running the script without arguments writes the ad-hoc signed bundle to `./dist/AgyPoolBar.app`.
+
+### Structured Switch Logs
+
+The daemon emits structured `logfmt` switch, cooldown, manual switch, token refresh, suspension, and toggle events to stdout, which `launchd` captures in `~/Library/Logs/agy-pool/agy-pool.stdout.log`.
+The last 20 events are also exposed via `GET /status` and rendered in the **Switches** tab of `AgyPoolBar`.

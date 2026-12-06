@@ -11,15 +11,20 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/amryadam/agy-pool/internal/admin"
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/importacct"
 	"github.com/amryadam/agy-pool/internal/oauth"
 	"github.com/amryadam/agy-pool/internal/proxy"
@@ -30,9 +35,13 @@ import (
 )
 
 const (
-	adminRequestTimeout = 2 * time.Second
-	shutdownTimeout     = 10 * time.Second
+	adminRequestTimeout     = 2 * time.Second
+	shutdownTimeout         = 10 * time.Second
+	backgroundQuotaInterval = 5 * time.Minute
+	agyVersionTimeout       = 2 * time.Second
 )
+
+var agyVersionRe = regexp.MustCompile(`\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b`)
 
 type cliDeps struct {
 	stdout            io.Writer
@@ -135,18 +144,35 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	}
 	cfg := st.Config()
 
+	evLog := events.NewLog(deps.stdout, 50, nil)
+	qCache := quota.NewCache()
+
 	rt := router.New(cfg.Accounts, nil)
 	tm := oauth.NewManager(st, deps.tokenEndpoint, deps.httpClient)
+	tm.SetEvents(evLog)
 	qc := quota.NewClient(proxy.DefaultCloudCodeUpstream, deps.httpClient)
+	qc.SetCache(qCache)
+	if ua := detectAgyUserAgent(ctx, expandHome(cfg.AgyBinary, deps.homeDir)); ua != "" {
+		qc.ObserveUserAgent(ua)
+	}
+
 	proxySrv, err := proxy.New(proxy.Config{
 		Router: rt,
 		Tokens: tm,
 		Quota:  qc,
+		Events: evLog,
 	})
 	if err != nil {
 		return err
 	}
-	adminHandler := admin.NewHandler(st, rt, tm)
+	adminHandler := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Quota:  qc,
+		Cache:  qCache,
+		Events: evLog,
+	})
 
 	// 2. Bind all three loopback listeners before serving so /healthz reflects ready proxies.
 	cloudLn, err := net.Listen("tcp", cfg.Listen.CloudCode)
@@ -176,13 +202,16 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	adminHTTP := &http.Server{
 		Handler:           adminHandler,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      20 * time.Second,
 	}
 
 	fmt.Fprintf(deps.stdout, "agy-pool listening: cloud_code=%s aicode=%s admin=%s\n",
 		cloudLn.Addr(), aiLn.Addr(), adminLn.Addr())
 
-	// 3. Serve concurrently and wait for signal cancellation or server failure.
+	// 3. Serve concurrently, run background quota refresh, and wait for shutdown.
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
+	go runBackgroundQuotaRefresh(bgCtx, rt, tm, qc, qCache, backgroundQuotaInterval)
 	errCh := make(chan error, 3)
 	serve := func(name string, srv *http.Server, ln net.Listener) {
 		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
@@ -199,7 +228,8 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	case serveErr = <-errCh:
 	}
 
-	// 4. Gracefully shut down all three HTTP servers.
+	// 4. Gracefully shut down background refresh and all three HTTP servers.
+	cancelBg()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = adminHTTP.Shutdown(shutdownCtx)
@@ -236,7 +266,7 @@ func runStatus(ctx context.Context, deps cliDeps) error {
 			i+1,
 			acct.Alias,
 			acct.Email,
-			formatAccountState(acct),
+			formatAccountState(acct.AccountStatus),
 			formatCooldowns(acct.Cooldowns),
 		)
 	}
@@ -613,4 +643,89 @@ func expandHome(path, homeDir string) string {
 		return filepath.Join(homeDir, strings.TrimPrefix(path, "~/"))
 	}
 	return path
+}
+
+// parseAgyVersion extracts a semantic version string from agy --version output.
+//
+// Examples: "agy version 1.2.3" -> "1.2.3", "v0.4.12-beta.1" -> "0.4.12-beta.1".
+func parseAgyVersion(output string) (string, bool) {
+	m := agyVersionRe.FindStringSubmatch(output)
+	if len(m) < 2 {
+		return "", false
+	}
+	return m[1], true
+}
+
+func detectAgyUserAgent(ctx context.Context, agyBinary string) string {
+	agyBinary = strings.TrimSpace(agyBinary)
+	if agyBinary == "" {
+		return ""
+	}
+	vctx, cancel := context.WithTimeout(ctx, agyVersionTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(vctx, agyBinary, "--version").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	ver, ok := parseAgyVersion(string(out))
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("antigravity/cli/%s (%s; %s; auth_method=consumer)", ver, runtime.GOOS, runtime.GOARCH)
+}
+
+func runBackgroundQuotaRefresh(
+	ctx context.Context,
+	rt *router.Router,
+	tm *oauth.TokenManager,
+	qc *quota.Client,
+	cache *quota.Cache,
+	interval time.Duration,
+) {
+	refreshOnce := func() {
+		accounts, _ := rt.Snapshot()
+		var eligible []string
+		for _, acct := range accounts {
+			if !acct.Enabled || acct.Suspended || acct.AuthError {
+				continue
+			}
+			if tm.HasAuthError(acct.Alias) {
+				continue
+			}
+			eligible = append(eligible, acct.Alias)
+		}
+		if len(eligible) == 0 {
+			return
+		}
+
+		var wg sync.WaitGroup
+		for _, alias := range eligible {
+			wg.Add(1)
+			go func(a string) {
+				defer wg.Done()
+				tok, err := tm.AccessToken(ctx, a)
+				if err != nil {
+					return
+				}
+				_, _ = qc.FetchSummary(ctx, a, tok, "")
+			}(alias)
+		}
+		wg.Wait()
+		if ctx.Err() == nil {
+			cache.MarkRefreshed(time.Now())
+		}
+	}
+
+	refreshOnce()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refreshOnce()
+		}
+	}
 }
