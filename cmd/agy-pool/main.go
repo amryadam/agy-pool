@@ -258,7 +258,7 @@ func runAccounts(ctx context.Context, args []string, deps cliDeps) error {
 		return runAccountsList(deps)
 	case "order":
 		if len(args) < 2 {
-			return errors.New("usage: agy-pool accounts order <a1> <a2> ...")
+			return errors.New("usage: agy-pool accounts order <a1> [a2...]")
 		}
 		return runAccountsOrder(ctx, args[1:], deps)
 	case "enable":
