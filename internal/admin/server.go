@@ -97,6 +97,7 @@ func NewHandlerWithOptions(opts Options) http.Handler {
 	}
 
 	var reloadMu sync.Mutex
+	var refreshMu sync.Mutex
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
@@ -108,8 +109,8 @@ func NewHandlerWithOptions(opts Options) http.Handler {
 		handleReload(w, opts.Store, opts.Router, opts.Tokens)
 	})
 	mux.HandleFunc("POST /quota/refresh", func(w http.ResponseWriter, r *http.Request) {
-		reloadMu.Lock()
-		defer reloadMu.Unlock()
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		handleQuotaRefresh(w, r, opts)
 	})
 	mux.HandleFunc("POST /accounts/switch", func(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +244,7 @@ func handleQuotaRefresh(w http.ResponseWriter, r *http.Request, opts Options) {
 	}
 
 	// 3. Record refresh completion timestamp and return updated status.
-	if opts.Cache != nil {
+	if opts.Cache != nil && r.Context().Err() == nil {
 		opts.Cache.MarkRefreshed(opts.Now())
 	}
 	writeJSON(w, http.StatusOK, buildStatus(opts))
