@@ -1,6 +1,7 @@
 package router
 
 import (
+	"errors"
 	"regexp"
 	"sync"
 	"testing"
@@ -428,6 +429,114 @@ func TestAuthErrorAndUpdateAccounts(t *testing.T) {
 	dec, ok = r.Select("", GroupGemini)
 	if !ok || dec.Alias != "acct2" {
 		t.Fatalf("Select after UpdateAccounts = (%+v, %v), want acct2", dec, ok)
+	}
+}
+
+func TestSwitchAllPromotesClearsCooldownAndRemapsAllPins(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+		{Alias: "acct3", Email: "three@example.com", Enabled: true},
+	}
+	r := New(accounts, clk.Now)
+
+	// Pin two conversations on acct1 and one on acct2.
+	if dec, ok := r.Select("conv-1", GroupGemini); !ok || dec.Alias != "acct1" {
+		t.Fatalf("Select(conv-1) = (%+v, %v), want acct1", dec, ok)
+	}
+	if dec, ok := r.Select("conv-2", Group3P); !ok || dec.Alias != "acct1" {
+		t.Fatalf("Select(conv-2) = (%+v, %v), want acct1", dec, ok)
+	}
+	r.MarkCooldown("acct1", GroupGemini, clk.Now().Add(15*time.Minute))
+	if dec, ok := r.Select("conv-on-target", GroupGemini); !ok || dec.Alias != "acct2" || dec.Remap != nil {
+		t.Fatalf("Select(conv-on-target) = (%+v, %v), want acct2/nil", dec, ok)
+	}
+
+	// Put acct2 into cooldown as well; SwitchAll("acct2") must clear it.
+	r.MarkCooldown("acct2", GroupGemini, clk.Now().Add(20*time.Minute))
+	r.MarkCooldown("acct2", Group3P, clk.Now().Add(20*time.Minute))
+
+	prevPrimary, pinsMoved, err := r.SwitchAll("acct2")
+	if err != nil {
+		t.Fatalf("SwitchAll(acct2): %v", err)
+	}
+	if prevPrimary != "acct1" {
+		t.Errorf("prevPrimary = %q, want acct1", prevPrimary)
+	}
+	if pinsMoved != 2 {
+		t.Errorf("pinsMoved = %d, want 2", pinsMoved)
+	}
+
+	// Verify priority order is [acct2, acct1, acct3] and acct2 cooldowns are cleared.
+	statuses, activePins := r.Snapshot()
+	if activePins != 3 {
+		t.Fatalf("activePins = %d, want 3", activePins)
+	}
+	if len(statuses) != 3 || statuses[0].Alias != "acct2" || statuses[1].Alias != "acct1" || statuses[2].Alias != "acct3" {
+		t.Fatalf("order after SwitchAll = %+v, want [acct2 acct1 acct3]", statuses)
+	}
+	if len(statuses[0].Cooldowns) != 0 {
+		t.Errorf("acct2 cooldowns after SwitchAll = %+v, want empty", statuses[0].Cooldowns)
+	}
+
+	// Conversations moved from acct1 must now route to acct2 with fresh distinct UUIDv4 tuples.
+	dec1, ok := r.Select("conv-1", GroupGemini)
+	if !ok || dec1.Alias != "acct2" || dec1.Remap == nil {
+		t.Fatalf("Select(conv-1) after SwitchAll = (%+v, %v), want acct2 with remap", dec1, ok)
+	}
+	dec2, ok := r.Select("conv-2", Group3P)
+	if !ok || dec2.Alias != "acct2" || dec2.Remap == nil {
+		t.Fatalf("Select(conv-2) after SwitchAll = (%+v, %v), want acct2 with remap", dec2, ok)
+	}
+	for label, rm := range map[string]*RemappedIDs{"conv-1": dec1.Remap, "conv-2": dec2.Remap} {
+		for field, val := range map[string]string{
+			"CascadeID":    rm.CascadeID,
+			"TrajectoryID": rm.TrajectoryID,
+			"SessionID":    rm.SessionID,
+		} {
+			if !uuidV4Re.MatchString(val) {
+				t.Errorf("%s.%s = %q is not a valid RFC 4122 UUIDv4", label, field, val)
+			}
+		}
+	}
+	if dec1.Remap.CascadeID == dec2.Remap.CascadeID {
+		t.Errorf("expected distinct remapped CascadeIDs across conversations, both got %q", dec1.Remap.CascadeID)
+	}
+
+	// Conversation already pinned on acct2 keeps its nil remap untouched.
+	decTarget, ok := r.Select("conv-on-target", GroupGemini)
+	if !ok || decTarget.Alias != "acct2" || decTarget.Remap != nil {
+		t.Fatalf("Select(conv-on-target) after SwitchAll = (%+v, %v), want acct2/nil", decTarget, ok)
+	}
+}
+
+func TestSwitchAllRejectsDisabledSuspendedAndAuthError(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	r := New(sampleAccounts(), clk.Now)
+
+	if _, _, err := r.SwitchAll("unknown"); !errors.Is(err, ErrAccountNotFound) {
+		t.Errorf("SwitchAll(unknown) err = %v, want ErrAccountNotFound", err)
+	}
+	if _, _, err := r.SwitchAll("acct3"); !errors.Is(err, ErrAccountDisabled) {
+		t.Errorf("SwitchAll(disabled) err = %v, want ErrAccountDisabled", err)
+	}
+
+	r.MarkSuspended("acct2")
+	if _, _, err := r.SwitchAll("acct2"); !errors.Is(err, ErrAccountSuspended) {
+		t.Errorf("SwitchAll(suspended) err = %v, want ErrAccountSuspended", err)
+	}
+	r.ClearSuspended("acct2")
+
+	r.MarkAuthError("acct2", true)
+	if _, _, err := r.SwitchAll("acct2"); !errors.Is(err, ErrAccountAuthError) {
+		t.Errorf("SwitchAll(auth_error) err = %v, want ErrAccountAuthError", err)
+	}
+
+	// Verify account order was not mutated by any rejected call.
+	statuses, _ := r.Snapshot()
+	if statuses[0].Alias != "acct1" || statuses[1].Alias != "acct2" || statuses[2].Alias != "acct3" {
+		t.Errorf("order mutated after rejected SwitchAll calls: %+v", statuses)
 	}
 }
 

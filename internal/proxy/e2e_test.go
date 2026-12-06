@@ -397,7 +397,7 @@ func TestEndToEndLifecycle(t *testing.T) {
 
 	byAlias := make(map[string]router.AccountStatus, len(status.Accounts))
 	for _, acct := range status.Accounts {
-		byAlias[acct.Alias] = acct
+		byAlias[acct.Alias] = acct.AccountStatus
 	}
 	acctAStatus, ok := byAlias["acct-a"]
 	if !ok {

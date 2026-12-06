@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/store"
 )
 
@@ -292,5 +293,38 @@ func TestManagerLeaderCancelDoesNotAbortCoalescedWaiter(t *testing.T) {
 	}
 	if persisted.RefreshToken != "survived-rotated-refresh" {
 		t.Fatalf("persisted RefreshToken = %q, want %q", persisted.RefreshToken, "survived-rotated-refresh")
+	}
+}
+
+func TestManagerEmitsTokenRefreshEvent(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenResponse{
+			AccessToken: "refreshed-tok",
+			TokenType:   "Bearer",
+			ExpiresIn:   3600,
+		})
+	}))
+	defer srv.Close()
+
+	st := setupTestStore(t, "primary", store.Token{
+		AccessToken:  "old-tok",
+		TokenType:    "Bearer",
+		RefreshToken: "ref-tok",
+		Expiry:       time.Now().Add(-time.Minute),
+	})
+
+	evLog := events.NewLog(nil, 10, nil)
+	mgr := NewManager(st, srv.URL, srv.Client())
+	mgr.SetEvents(evLog)
+
+	if _, err := mgr.AccessToken(context.Background(), "primary"); err != nil {
+		t.Fatalf("AccessToken: %v", err)
+	}
+	recent := evLog.Recent(10)
+	if len(recent) != 1 || recent[0].Type != "token_refresh" || recent[0].Alias != "primary" || recent[0].Reason != "refresh" || recent[0].ResetTime == "" {
+		t.Fatalf("events = %+v, want single token_refresh event for primary", recent)
 	}
 }

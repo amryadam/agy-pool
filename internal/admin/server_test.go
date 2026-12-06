@@ -1,17 +1,22 @@
 package admin_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/amryadam/agy-pool/internal/admin"
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/oauth"
+	"github.com/amryadam/agy-pool/internal/quota"
 	"github.com/amryadam/agy-pool/internal/router"
 	"github.com/amryadam/agy-pool/internal/store"
 )
@@ -243,11 +248,299 @@ func TestAdminMethodNotAllowed(t *testing.T) {
 		{http.MethodPost, "/healthz"},
 		{http.MethodPost, "/status"},
 		{http.MethodGet, "/reload"},
+		{http.MethodGet, "/quota/refresh"},
+		{http.MethodGet, "/accounts/switch"},
+		{http.MethodGet, "/accounts/toggle"},
+		{http.MethodGet, "/accounts/unsuspend"},
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, http.StatusMethodNotAllowed)
 		}
+	}
+}
+
+func TestAdminStatusIncludesQuotaAndEventsNewestFirstCappedAt20(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	evLog := events.NewLog(nil, 50, func() time.Time { return now })
+	for i := 0; i < 25; i++ {
+		evLog.Record(events.Event{
+			Timestamp: now.Add(time.Duration(i) * time.Second),
+			Type:      "cooldown",
+			Alias:     "primary",
+			Reason:    "429",
+		})
+	}
+
+	qCache := quota.NewCache()
+	qCache.Set("primary", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.72},
+		},
+	})
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Cache:  qCache,
+		Events: evLog,
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /status = %d, want 200", rec.Code)
+	}
+
+	var got admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal /status: %v", err)
+	}
+	if len(got.Accounts) != 1 || got.Accounts[0].Quota == nil || len(got.Accounts[0].Quota.Buckets) != 1 {
+		t.Fatalf("expected cached quota on accounts[0], got %+v", got.Accounts)
+	}
+	if got.Accounts[0].Quota.Buckets[0].RemainingFraction != 0.72 {
+		t.Errorf("remaining_fraction = %v, want 0.72", got.Accounts[0].Quota.Buckets[0].RemainingFraction)
+	}
+	if len(got.Events) != 20 {
+		t.Fatalf("len(Events) = %d, want 20", len(got.Events))
+	}
+	if !got.Events[0].Timestamp.Equal(now.Add(24 * time.Second)) {
+		t.Errorf("Events[0].Timestamp = %v, want newest (%v)", got.Events[0].Timestamp, now.Add(24*time.Second))
+	}
+}
+
+func TestAdminQuotaRefreshThrottleAndForce(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+		{Alias: "backup", Email: "backup@example.com", Enabled: true},
+		{Alias: "disabled", Email: "disabled@example.com", Enabled: false},
+		{Alias: "suspended", Email: "suspended@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+	rt.MarkSuspended("suspended")
+
+	for _, acct := range accounts {
+		if err := st.SaveToken(acct.Alias, store.Token{
+			AccessToken:  "tok-" + acct.Alias,
+			TokenType:    "Bearer",
+			RefreshToken: "ref-" + acct.Alias,
+			Expiry:       time.Now().UTC().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveToken(%s): %v", acct.Alias, err)
+		}
+	}
+
+	var quotaHits atomic.Int32
+	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		quotaHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.85}]}]}`))
+	}))
+	defer quotaSrv.Close()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	qCache := quota.NewCache()
+	qClient := quota.NewClient(quotaSrv.URL, quotaSrv.Client())
+	qClient.SetCache(qCache)
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Quota:  qClient,
+		Cache:  qCache,
+		Now:    func() time.Time { return now },
+	})
+
+	// 1. Initial POST /quota/refresh hits upstream for primary and backup (skips disabled and suspended).
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/quota/refresh", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial POST /quota/refresh = %d, want 200", rec.Code)
+	}
+	if got := quotaHits.Load(); got != 2 {
+		t.Fatalf("initial quota upstream hits = %d, want 2", got)
+	}
+	var status admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal refresh status: %v", err)
+	}
+	if status.Accounts[0].Quota == nil || status.Accounts[1].Quota == nil {
+		t.Fatalf("expected primary and backup quotas to be populated: %+v", status.Accounts)
+	}
+	if status.Accounts[2].Quota != nil || status.Accounts[3].Quota != nil {
+		t.Errorf("expected disabled and suspended quotas to remain nil: %+v", status.Accounts)
+	}
+
+	// 2. Second call 10s later without ?force=true is throttled (zero upstream hits).
+	now = now.Add(10 * time.Second)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/quota/refresh", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("throttled POST /quota/refresh = %d, want 200", rec2.Code)
+	}
+	if got := quotaHits.Load(); got != 2 {
+		t.Fatalf("throttled quota upstream hits = %d, want 2", got)
+	}
+
+	// 3. Call with ?force=true bypasses the 30s throttle.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/quota/refresh?force=true", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("forced POST /quota/refresh = %d, want 200", rec3.Code)
+	}
+	if got := quotaHits.Load(); got != 4 {
+		t.Fatalf("forced quota upstream hits = %d, want 4", got)
+	}
+}
+
+func TestAdminSwitchAccountPersistsAndRejectsIneligible(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+		{Alias: "backup", Email: "backup@example.com", Enabled: true},
+		{Alias: "disabled", Email: "disabled@example.com", Enabled: false},
+		{Alias: "suspended", Email: "suspended@example.com", Enabled: true},
+		{Alias: "broken", Email: "broken@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+	rt.MarkSuspended("suspended")
+	triggerTokenAuthError(t, st, tm, "broken")
+
+	// Pin two conversations on primary and put backup in cooldown.
+	if _, ok := rt.Select("conv-a", router.GroupGemini); !ok {
+		t.Fatal("Select(conv-a) failed")
+	}
+	if _, ok := rt.Select("conv-b", router.Group3P); !ok {
+		t.Fatal("Select(conv-b) failed")
+	}
+	rt.MarkCooldown("backup", router.GroupGemini, time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+
+	evLog := events.NewLog(nil, 50, nil)
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Events: evLog,
+	})
+
+	postSwitch := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/accounts/switch", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Reject unknown (400) and disabled/suspended/auth_error (409).
+	if rec := postSwitch(`{"alias":"nope"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("switch unknown = %d, want 400", rec.Code)
+	}
+	if rec := postSwitch(`{"alias":"disabled"}`); rec.Code != http.StatusConflict {
+		t.Errorf("switch disabled = %d, want 409", rec.Code)
+	}
+	if rec := postSwitch(`{"alias":"suspended"}`); rec.Code != http.StatusConflict {
+		t.Errorf("switch suspended = %d, want 409", rec.Code)
+	}
+	if rec := postSwitch(`{"alias":"broken"}`); rec.Code != http.StatusConflict {
+		t.Errorf("switch auth_error = %d, want 409", rec.Code)
+	}
+
+	// Valid switch to backup promotes it, persists config.json, and records manual_switch event.
+	rec := postSwitch(`{"alias":"backup"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch backup = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	var status admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal switch response: %v", err)
+	}
+	if status.Accounts[0].Alias != "backup" || status.Accounts[1].Alias != "primary" {
+		t.Fatalf("accounts order = %+v, want backup then primary", status.Accounts)
+	}
+	if len(status.Accounts[0].Cooldowns) != 0 {
+		t.Errorf("expected backup cooldown cleared, got %+v", status.Accounts[0].Cooldowns)
+	}
+	if len(status.Events) != 1 || status.Events[0].Type != "manual_switch" ||
+		status.Events[0].From != "primary" || status.Events[0].To != "backup" || status.Events[0].PinsMoved != 2 {
+		t.Errorf("events = %+v, want single manual_switch primary->backup pins_moved=2", status.Events)
+	}
+
+	// Verify config.json on disk reflects the new order.
+	if err := st.Reload(); err != nil {
+		t.Fatalf("store.Reload: %v", err)
+	}
+	diskOrder := st.Config().Accounts
+	if diskOrder[0].Alias != "backup" || diskOrder[1].Alias != "primary" {
+		t.Errorf("persisted config.json order = %+v, want backup then primary", diskOrder)
+	}
+}
+
+func TestAdminToggleAndUnsuspend(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+		{Alias: "backup", Email: "backup@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+	rt.MarkSuspended("backup")
+
+	var logBuf bytes.Buffer
+	evLog := events.NewLog(&logBuf, 50, nil)
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Events: evLog,
+	})
+
+	// 1. Toggle backup disabled -> persisted to config.json and logged.
+	toggleRec := httptest.NewRecorder()
+	h.ServeHTTP(toggleRec, httptest.NewRequest(http.MethodPost, "/accounts/toggle", strings.NewReader(`{"alias":"backup","enabled":false}`)))
+	if toggleRec.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/toggle = %d, want 200", toggleRec.Code)
+	}
+	if err := st.Reload(); err != nil {
+		t.Fatalf("store.Reload: %v", err)
+	}
+	if st.Config().Accounts[1].Enabled {
+		t.Errorf("expected backup enabled=false in config.json")
+	}
+
+	// 2. Unsuspend backup -> clears suspended flag and logs unsuspended event.
+	unsuspRec := httptest.NewRecorder()
+	h.ServeHTTP(unsuspRec, httptest.NewRequest(http.MethodPost, "/accounts/unsuspend", strings.NewReader(`{"alias":"backup"}`)))
+	if unsuspRec.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/unsuspend = %d, want 200", unsuspRec.Code)
+	}
+	var status admin.StatusResponse
+	if err := json.Unmarshal(unsuspRec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal unsuspend response: %v", err)
+	}
+	if status.Accounts[1].Suspended {
+		t.Errorf("expected backup suspended=false after unsuspend")
+	}
+	if len(status.Events) != 2 || status.Events[0].Type != "unsuspended" || status.Events[1].Type != "toggle" || status.Events[1].Reason != "disabled" {
+		t.Errorf("events = %+v, want [unsuspended, toggle(disabled)]", status.Events)
+	}
+
+	// 3. Unknown alias returns 400 for both toggle and unsuspend.
+	badToggle := httptest.NewRecorder()
+	h.ServeHTTP(badToggle, httptest.NewRequest(http.MethodPost, "/accounts/toggle", strings.NewReader(`{"alias":"missing","enabled":true}`)))
+	if badToggle.Code != http.StatusBadRequest {
+		t.Errorf("toggle unknown = %d, want 400", badToggle.Code)
+	}
+	badUnsusp := httptest.NewRecorder()
+	h.ServeHTTP(badUnsusp, httptest.NewRequest(http.MethodPost, "/accounts/unsuspend", strings.NewReader(`{"alias":"missing"}`)))
+	if badUnsusp.Code != http.StatusBadRequest {
+		t.Errorf("unsuspend unknown = %d, want 400", badUnsusp.Code)
 	}
 }

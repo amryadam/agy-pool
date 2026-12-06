@@ -1,28 +1,61 @@
 // Package admin exposes loopback-only HTTP endpoints for liveness,
-// routing status inspection, and live configuration reload.
+// routing status inspection, quota refresh, account control, and reload.
 //
-//     GET  /healthz -> 200 OK {"ok":true}
-//     GET  /status  -> 200 OK StatusResponse (router + OAuth errs)
-//     POST /reload  -> reload store -> update router -> clear errs
-//                        |-- store error -> 400 (old state kept)
-//                        +-- success     -> 200 OK {"ok":true}
+//     GET  /healthz            -> 200 OK {"ok":true}
+//     GET  /status             -> 200 OK StatusResponse
+//     POST /reload             -> reload disk -> update router -> 200
+//     POST /quota/refresh      -> 30s cache or parallel fetch -> 200
+//     POST /accounts/switch    -> promote #1 + remap pins -> 200
+//     POST /accounts/toggle    -> persist enabled flag -> 200
+//     POST /accounts/unsuspend -> clear suspension -> 200
 package admin
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"sync"
+	"time"
 
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/oauth"
+	"github.com/amryadam/agy-pool/internal/quota"
 	"github.com/amryadam/agy-pool/internal/router"
 	"github.com/amryadam/agy-pool/internal/store"
 )
 
-// StatusResponse is the JSON payload returned by GET /status.
+const (
+	quotaRefreshThrottle = 30 * time.Second
+	statusEventsLimit    = 20
+	maxControlBodyBytes  = 64 << 10
+)
+
+// AccountStatusView combines an account's routing status with its latest
+// cached quota summary when available.
+type AccountStatusView struct {
+	router.AccountStatus
+	Quota *quota.AccountQuota `json:"quota,omitempty"`
+}
+
+// StatusResponse is the JSON payload returned by GET /status and control
+// mutation endpoints.
 type StatusResponse struct {
-	OK         bool                   `json:"ok"`
-	ActivePins int                    `json:"active_pins"`
-	Accounts   []router.AccountStatus `json:"accounts"`
+	OK         bool                `json:"ok"`
+	ActivePins int                 `json:"active_pins"`
+	Accounts   []AccountStatusView `json:"accounts"`
+	Events     []events.Event      `json:"events"`
+}
+
+// Options configures the loopback admin HTTP handler.
+type Options struct {
+	Store  *store.Store
+	Router *router.Router
+	Tokens *oauth.TokenManager
+	Quota  *quota.Client
+	Cache  *quota.Cache
+	Events *events.Log
+	Now    func() time.Time
 }
 
 type okResponse struct {
@@ -30,24 +63,69 @@ type okResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
-// NewHandler returns an http.Handler serving GET /healthz, GET /status,
-// and POST /reload.
+type aliasRequest struct {
+	Alias string `json:"alias"`
+}
+
+type toggleRequest struct {
+	Alias   string `json:"alias"`
+	Enabled bool   `json:"enabled"`
+}
+
+// NewHandler returns an http.Handler serving the loopback admin API with the
+// core store, router, and token manager dependencies.
+func NewHandler(st *store.Store, rt *router.Router, tm *oauth.TokenManager) http.Handler {
+	return NewHandlerWithOptions(Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+	})
+}
+
+// NewHandlerWithOptions returns an http.Handler serving GET /healthz,
+// GET /status, POST /reload, POST /quota/refresh, POST /accounts/switch,
+// POST /accounts/toggle, and POST /accounts/unsuspend.
 //
 // Guarantees:
-//   - GET /status merges TokenManager auth-error flags into the router snapshot.
-//   - POST /reload serializes concurrent reloads and leaves existing in-memory
-//     state untouched if disk validation fails.
-func NewHandler(st *store.Store, rt *router.Router, tm *oauth.TokenManager) http.Handler {
+//   - GET /status merges TokenManager auth-error flags, cached quota, and
+//     up to 20 recent events without blocking on upstream HTTP calls.
+//   - All mutation endpoints serialize through a single mutex and return
+//     updated StatusResponse payloads on success.
+func NewHandlerWithOptions(opts Options) http.Handler {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+
 	var reloadMu sync.Mutex
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		handleStatus(w, rt, tm)
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, buildStatus(opts))
 	})
-	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, _ *http.Request) {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
-		handleReload(w, st, rt, tm)
+		handleReload(w, opts.Store, opts.Router, opts.Tokens)
+	})
+	mux.HandleFunc("POST /quota/refresh", func(w http.ResponseWriter, r *http.Request) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		handleQuotaRefresh(w, r, opts)
+	})
+	mux.HandleFunc("POST /accounts/switch", func(w http.ResponseWriter, r *http.Request) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		handleAccountSwitch(w, r, opts)
+	})
+	mux.HandleFunc("POST /accounts/toggle", func(w http.ResponseWriter, r *http.Request) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		handleAccountToggle(w, r, opts)
+	})
+	mux.HandleFunc("POST /accounts/unsuspend", func(w http.ResponseWriter, r *http.Request) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		handleAccountUnsuspend(w, r, opts)
 	})
 	return mux
 }
@@ -56,30 +134,44 @@ func handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, okResponse{OK: true})
 }
 
-func handleStatus(w http.ResponseWriter, rt *router.Router, tm *oauth.TokenManager) {
+func buildStatus(opts Options) StatusResponse {
 	var (
-		accounts   []router.AccountStatus
-		activePins int
+		rawAccounts []router.AccountStatus
+		activePins  int
 	)
-	if rt != nil {
-		accounts, activePins = rt.Snapshot()
-	}
-	if accounts == nil {
-		accounts = []router.AccountStatus{}
-	}
-	if tm != nil {
-		for i := range accounts {
-			if tm.HasAuthError(accounts[i].Alias) {
-				accounts[i].AuthError = true
-			}
-		}
+	if opts.Router != nil {
+		rawAccounts, activePins = opts.Router.Snapshot()
 	}
 
-	writeJSON(w, http.StatusOK, StatusResponse{
+	views := make([]AccountStatusView, len(rawAccounts))
+	for i, acct := range rawAccounts {
+		if opts.Tokens != nil && opts.Tokens.HasAuthError(acct.Alias) {
+			acct.AuthError = true
+		}
+		view := AccountStatusView{AccountStatus: acct}
+		if opts.Cache != nil {
+			if q, ok := opts.Cache.Get(acct.Alias); ok {
+				qCopy := q
+				view.Quota = &qCopy
+			}
+		}
+		views[i] = view
+	}
+
+	var recent []events.Event
+	if opts.Events != nil {
+		recent = opts.Events.Recent(statusEventsLimit)
+	}
+	if recent == nil {
+		recent = []events.Event{}
+	}
+
+	return StatusResponse{
 		OK:         true,
 		ActivePins: activePins,
-		Accounts:   accounts,
-	})
+		Accounts:   views,
+		Events:     recent,
+	}
 }
 
 func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm *oauth.TokenManager) {
@@ -115,6 +207,225 @@ func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm 
 	}
 
 	writeJSON(w, http.StatusOK, okResponse{OK: true})
+}
+
+func handleQuotaRefresh(w http.ResponseWriter, r *http.Request, opts Options) {
+	force := r.URL.Query().Get("force") == "true"
+
+	// 1. Return cached status immediately when within the 30s throttle window.
+	if !force && opts.Cache != nil {
+		last := opts.Cache.LastRefresh()
+		if !last.IsZero() && opts.Now().Sub(last) < quotaRefreshThrottle {
+			writeJSON(w, http.StatusOK, buildStatus(opts))
+			return
+		}
+	}
+
+	// 2. Fetch quota summaries in parallel for all enabled, non-suspended accounts.
+	if opts.Router != nil && opts.Quota != nil && opts.Tokens != nil {
+		accounts, _ := opts.Router.Snapshot()
+		var wg sync.WaitGroup
+		for _, acct := range accounts {
+			if !acct.Enabled || acct.Suspended {
+				continue
+			}
+			wg.Add(1)
+			go func(alias string) {
+				defer wg.Done()
+				tok, err := opts.Tokens.AccessToken(r.Context(), alias)
+				if err != nil {
+					return
+				}
+				_, _ = opts.Quota.FetchSummary(r.Context(), alias, tok, "")
+			}(acct.Alias)
+		}
+		wg.Wait()
+	}
+
+	// 3. Record refresh completion timestamp and return updated status.
+	if opts.Cache != nil {
+		opts.Cache.MarkRefreshed(opts.Now())
+	}
+	writeJSON(w, http.StatusOK, buildStatus(opts))
+}
+
+func handleAccountSwitch(w http.ResponseWriter, r *http.Request, opts Options) {
+	if opts.Store == nil || opts.Router == nil {
+		writeJSON(w, http.StatusInternalServerError, okResponse{
+			OK:    false,
+			Error: "admin: store and router must be configured",
+		})
+		return
+	}
+
+	var req aliasRequest
+	if err := decodeJSONBody(r, &req); err != nil || req.Alias == "" {
+		writeJSON(w, http.StatusBadRequest, okResponse{
+			OK:    false,
+			Error: "admin: alias is required",
+		})
+		return
+	}
+
+	// 1. Sync TokenManager auth-error state onto router before switching.
+	if opts.Tokens != nil && opts.Tokens.HasAuthError(req.Alias) {
+		opts.Router.MarkAuthError(req.Alias, true)
+	}
+
+	// 2. Promote alias, clear its cooldowns, and remap active pins.
+	prevPrimary, pinsMoved, err := opts.Router.SwitchAll(req.Alias)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, router.ErrAccountNotFound):
+			status = http.StatusBadRequest
+		case errors.Is(err, router.ErrAccountDisabled),
+			errors.Is(err, router.ErrAccountSuspended),
+			errors.Is(err, router.ErrAccountAuthError):
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, okResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	// 3. Persist the reordered account priority list to config.json.
+	cfg := opts.Store.Config()
+	if idx := findAccountIndex(cfg.Accounts, req.Alias); idx > 0 {
+		target := cfg.Accounts[idx]
+		copy(cfg.Accounts[1:idx+1], cfg.Accounts[0:idx])
+		cfg.Accounts[0] = target
+	}
+	if err := opts.Store.SaveConfig(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, okResponse{
+			OK:    false,
+			Error: err.Error(),
+		})
+		return
+	}
+
+	// 4. Emit manual_switch event and return updated status.
+	if opts.Events != nil {
+		opts.Events.Record(events.Event{
+			Type:      "manual_switch",
+			From:      prevPrimary,
+			To:        req.Alias,
+			PinsMoved: pinsMoved,
+		})
+	}
+	writeJSON(w, http.StatusOK, buildStatus(opts))
+}
+
+func handleAccountToggle(w http.ResponseWriter, r *http.Request, opts Options) {
+	if opts.Store == nil || opts.Router == nil {
+		writeJSON(w, http.StatusInternalServerError, okResponse{
+			OK:    false,
+			Error: "admin: store and router must be configured",
+		})
+		return
+	}
+
+	var req toggleRequest
+	if err := decodeJSONBody(r, &req); err != nil || req.Alias == "" {
+		writeJSON(w, http.StatusBadRequest, okResponse{
+			OK:    false,
+			Error: "admin: alias is required",
+		})
+		return
+	}
+
+	cfg := opts.Store.Config()
+	idx := findAccountIndex(cfg.Accounts, req.Alias)
+	if idx < 0 {
+		writeJSON(w, http.StatusBadRequest, okResponse{
+			OK:    false,
+			Error: "admin: account not found",
+		})
+		return
+	}
+
+	cfg.Accounts[idx].Enabled = req.Enabled
+	if err := opts.Store.SaveConfig(cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, okResponse{
+			OK:    false,
+			Error: err.Error(),
+		})
+		return
+	}
+	opts.Router.UpdateAccounts(cfg.Accounts)
+
+	reason := "disabled"
+	if req.Enabled {
+		reason = "enabled"
+	}
+	if opts.Events != nil {
+		opts.Events.Record(events.Event{
+			Type:   "toggle",
+			Alias:  req.Alias,
+			Reason: reason,
+		})
+	}
+	writeJSON(w, http.StatusOK, buildStatus(opts))
+}
+
+func handleAccountUnsuspend(w http.ResponseWriter, r *http.Request, opts Options) {
+	if opts.Router == nil {
+		writeJSON(w, http.StatusInternalServerError, okResponse{
+			OK:    false,
+			Error: "admin: router must be configured",
+		})
+		return
+	}
+
+	var req aliasRequest
+	if err := decodeJSONBody(r, &req); err != nil || req.Alias == "" {
+		writeJSON(w, http.StatusBadRequest, okResponse{
+			OK:    false,
+			Error: "admin: alias is required",
+		})
+		return
+	}
+
+	accounts, _ := opts.Router.Snapshot()
+	found := false
+	for _, acct := range accounts {
+		if acct.Alias == req.Alias {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeJSON(w, http.StatusBadRequest, okResponse{
+			OK:    false,
+			Error: "admin: account not found",
+		})
+		return
+	}
+
+	opts.Router.ClearSuspended(req.Alias)
+	if opts.Events != nil {
+		opts.Events.Record(events.Event{
+			Type:  "unsuspended",
+			Alias: req.Alias,
+		})
+	}
+	writeJSON(w, http.StatusOK, buildStatus(opts))
+}
+
+func findAccountIndex(accounts []store.AccountConfig, alias string) int {
+	for i, acct := range accounts {
+		if acct.Alias == alias {
+			return i
+		}
+	}
+	return -1
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return errors.New("empty body")
+	}
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, maxControlBodyBytes)).Decode(dst)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

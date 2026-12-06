@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/amryadam/agy-pool/internal/events"
 	"github.com/amryadam/agy-pool/internal/store"
 )
 
@@ -43,6 +44,7 @@ type TokenManager struct {
 	mu         sync.Mutex
 	inflight   map[string]*inflightCall
 	authErrors map[string]bool
+	events     *events.Log
 }
 
 // NewManager constructs a TokenManager backed by st.
@@ -61,6 +63,20 @@ func NewManager(st *store.Store, tokenEndpoint string, httpClient *http.Client) 
 		inflight:      make(map[string]*inflightCall),
 		authErrors:    make(map[string]bool),
 	}
+}
+
+// SetEvents attaches an optional event log for token_refresh events.
+func (m *TokenManager) SetEvents(ev *events.Log) {
+	m.mu.Lock()
+	m.events = ev
+	m.mu.Unlock()
+}
+
+func (m *TokenManager) getEvents() *events.Log {
+	m.mu.Lock()
+	ev := m.events
+	m.mu.Unlock()
+	return ev
 }
 
 // AccessToken returns a valid access token for alias, refreshing if it expires within 5 minutes.
@@ -188,5 +204,17 @@ func (m *TokenManager) doRefresh(ctx context.Context, alias string, force bool) 
 	}
 
 	m.ClearAuthError(alias)
+	if ev := m.getEvents(); ev != nil {
+		resetTime := ""
+		if !updated.Expiry.IsZero() {
+			resetTime = updated.Expiry.UTC().Format(time.RFC3339)
+		}
+		ev.Record(events.Event{
+			Type:      "token_refresh",
+			Alias:     alias,
+			Reason:    "refresh",
+			ResetTime: resetTime,
+		})
+	}
 	return updated.AccessToken, nil
 }
