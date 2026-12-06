@@ -486,23 +486,7 @@ private struct BackupAccountRow: View {
         return theme.statusGreen
     }
 
-    private var compactQuotaSummary: String? {
-        let g5 = account.bucket(for: "gemini-5h").map { "\($0.percent)%" }
-        let gw = account.bucket(for: "gemini-weekly").map { "\($0.percent)%" }
-        let c5 = account.bucket(for: "3p-5h").map { "\($0.percent)%" }
-        let cw = account.bucket(for: "3p-weekly").map { "\($0.percent)%" }
-
-        var segments: [String] = []
-        if g5 != nil || gw != nil {
-            segments.append("G \(g5 ?? "—")/\(gw ?? "—")")
-        }
-        if c5 != nil || cw != nil {
-            segments.append("C \(c5 ?? "—")/\(cw ?? "—")")
-        }
-        return segments.isEmpty ? nil : segments.joined(separator: " · ")
-    }
-
-    private var metaText: String {
+    private var statusOverrideText: String? {
         if account.suspended {
             return "403 TOS_VIOLATION"
         }
@@ -515,7 +499,7 @@ private struct BackupAccountRow: View {
         if let cooldown = account.activeCooldown(now: now) {
             return "Cooling down · \(CountdownFormatter.format(until: cooldown.until, now: now))"
         }
-        return compactQuotaSummary ?? "No quota data"
+        return nil
     }
 
     private var metaColor: Color {
@@ -541,7 +525,7 @@ private struct BackupAccountRow: View {
                             .fill(statusDotColor)
                             .frame(width: 8, height: 8)
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 5) {
                                 Text(account.alias)
                                     .font(.system(size: 15, weight: .medium))
@@ -554,12 +538,27 @@ private struct BackupAccountRow: View {
                                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                             }
 
-                            Text(metaText)
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(metaColor)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            if let overrideText = statusOverrideText {
+                                Text(overrideText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(metaColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            } else if !isExpanded {
+                                HStack(spacing: 10) {
+                                    GeminiMiniBar(
+                                        label: "5h",
+                                        bucket: account.bucket(for: "gemini-5h"),
+                                        theme: theme
+                                    )
+                                    GeminiMiniBar(
+                                        label: "wk",
+                                        bucket: account.bucket(for: "gemini-weekly"),
+                                        theme: theme
+                                    )
+                                }
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -679,6 +678,51 @@ private struct BackupAccountRow: View {
                     onUnsuspend()
                 }
             }
+        }
+    }
+}
+
+private struct GeminiMiniBar: View {
+    let label: String
+    let bucket: BucketSnapshot?
+    let theme: Theme
+
+    private var fillFraction: CGFloat {
+        guard let bucket else { return 0 }
+        return CGFloat(max(bucket.percent, 2)) / 100.0
+    }
+
+    private var fillColor: Color {
+        guard let bucket else { return theme.meterTrack }
+        if bucket.percent <= 15 {
+            return theme.statusRed
+        }
+        if bucket.percent <= 40 {
+            return theme.statusAmber
+        }
+        return theme.statusGreen
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(theme.inkMeta)
+
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(theme.meterTrack)
+                    .frame(width: 34, height: 4)
+
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(fillColor)
+                    .frame(width: 34 * fillFraction, height: 4)
+            }
+
+            Text(bucket.map { "\($0.percent)%" } ?? "—")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(theme.inkSecondary)
         }
     }
 }
