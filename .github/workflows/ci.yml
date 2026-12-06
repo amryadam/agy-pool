@@ -24,3 +24,18 @@ jobs:
 
       - name: Staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  macos-menubar:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: macos/AgyPoolBar
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test AgyPoolBar
+        run: swift test
+
+      - name: Build AgyPoolBar release
+        run: swift build -c release
