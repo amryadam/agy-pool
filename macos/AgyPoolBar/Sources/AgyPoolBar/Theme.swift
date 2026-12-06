@@ -31,57 +31,34 @@ struct Theme: Sendable {
 
     var isDark: Bool { appearance == .dark }
 
-    // Surfaces (Juice v2 tokens)
-    var ground: Color { isDark ? Color(hex: 0x000000) : Color(hex: 0xF5F5F7) }
+    // Surfaces
+    var ground: Color { isDark ? Color(hex: 0x000000) : Color(hex: 0xF1F1F1) }
     var surfaceCard: Color { isDark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF) }
-    var surfaceHover: Color { isDark ? Color(hex: 0x181818) : Color(hex: 0xF0F0F2) }
-    var pillBg: Color { isDark ? Color(hex: 0x1C1C1C) : Color(hex: 0xE5E5EA) }
-    var tabActive: Color {
-        isDark ? Color(hex: 0x444444, alpha: 0.33) : Color.black.opacity(0.08)
-    }
-    var trackBg: Color {
-        isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)
-    }
+    var surfaceLog: Color { isDark ? Color(hex: 0x080808) : Color(hex: 0xFFFFFF) }
+    var surfaceLogBar: Color { isDark ? Color(hex: 0x090909) : Color(hex: 0xF5F5F5) }
+    var surfaceButton: Color { isDark ? Color(hex: 0x151515) : Color(hex: 0xF5F5F5) }
+    var surfaceButtonHover: Color { isDark ? Color(hex: 0x1D1D1D) : Color(hex: 0xEBEBEB) }
 
-    // Legacy aliases kept for DaemonTabView & shared callers
-    var surfaceButton: Color { pillBg }
-    var surfaceButtonHover: Color { surfaceHover }
-
-    // Log Window (matches active Dark/Light appearance with no dark panels in Light mode)
-    var logBg: Color { isDark ? Color(hex: 0x0B0B0C) : Color(hex: 0xFFFFFF) }
-    var logHeadTop: Color { isDark ? Color(hex: 0x171717) : Color(hex: 0xF8F8FA) }
-    var logHeadBottom: Color { isDark ? Color(hex: 0x0B0B0C) : Color(hex: 0xF1F1F4) }
-    var logBorder: Color { isDark ? Color(hex: 0x2A2A2A) : Color(hex: 0xE2E2E6) }
-    var logTitle: Color { isDark ? Color(hex: 0xE2E8F0) : Color(hex: 0x111111) }
-    var logText: Color { isDark ? Color(hex: 0xB6B6B6) : Color(hex: 0x333338) }
-    var logTimestamp: Color { isDark ? Color(hex: 0x6E6E73) : Color(hex: 0x6E6E73) }
-    var logMeta: Color { isDark ? Color(hex: 0x94A3B8) : Color(hex: 0x66666B) }
-
-    // Active Hero Card (pure white card in Light mode, pitch dark in Dark mode)
-    var activeHeroBg: Color { isDark ? Color(hex: 0x0D0D0D) : Color(hex: 0xFFFFFF) }
-    var activeHeroBorder: Color { isDark ? Color(hex: 0x262626) : Color(hex: 0xD1D1D6) }
-    var activeCardBackground: Color { activeHeroBg }
+    // Active Hero Card (pure white in Light mode, dark in Dark mode)
+    var activeCardBackground: Color { isDark ? Color(hex: 0x101010) : Color(hex: 0xFFFFFF) }
     var activeCardInk: Color { isDark ? Color(hex: 0xFFFFFF) : Color(hex: 0x111111) }
-    var activeCardText: Color { isDark ? Color(hex: 0xF4F4F4) : Color(hex: 0x111111) }
-    var activeCardLabel: Color { isDark ? Color(hex: 0xA3A3A3) : Color(hex: 0x55555A) }
-    var activeCardMuted: Color { isDark ? Color(hex: 0x888888) : Color(hex: 0x6E6E73) }
-    var activeCardReset: Color { isDark ? Color(hex: 0x737373) : Color(hex: 0x8E8E93) }
-    var activeCardTrack: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08) }
+    var activeCardMuted: Color { isDark ? Color(hex: 0x888888) : Color(hex: 0x666666) }
+    var activeCardTrack: Color { isDark ? Color(hex: 0x252525) : Color(hex: 0xE2E2E2) }
+    var activeDiscBackground: Color { isDark ? Color(hex: 0xFFFFFF) : Color(hex: 0x111111) }
+    var activeDiscInk: Color { isDark ? Color(hex: 0x111111) : Color(hex: 0xFFFFFF) }
 
     // Borders
-    var borderCard: Color { isDark ? Color(hex: 0x222222) : Color(hex: 0xE2E2E6) }
-    var borderSubtle: Color { isDark ? Color(hex: 0x1A1A1A) : Color(hex: 0xE8E8EC) }
-    var borderHover: Color { Color(hex: 0x888888, alpha: 0.35) }
-    var borderRule: Color { isDark ? Color(hex: 0x2A2A2A) : Color(hex: 0xDCDCE0) }
-    var borderLog: Color { logBorder }
-    var borderActive: Color { activeHeroBorder }
+    var borderSubtle: Color { isDark ? Color(hex: 0x222222) : Color(hex: 0xE6E6E6) }
+    var borderCard: Color { isDark ? Color(hex: 0x242424) : Color(hex: 0xE2E2E2) }
+    var borderRule: Color { isDark ? Color(hex: 0x333333) : Color(hex: 0xDDDDDD) }
+    var borderLog: Color { isDark ? Color(hex: 0x444444) : Color(hex: 0xD4D4D4) }
+    var borderActive: Color { isDark ? Color(hex: 0x555555) : Color(hex: 0xCCCCCC) }
 
     // Inks
-    var inkStrong: Color { isDark ? Color(hex: 0xFFFFFF) : Color(hex: 0x000000) }
-    var inkPrimary: Color { isDark ? Color(hex: 0xF4F4F4) : Color(hex: 0x111111) }
-    var inkSecondary: Color { isDark ? Color(hex: 0x999999) : Color(hex: 0x66666B) }
-    var inkMeta: Color { isDark ? Color(hex: 0x6E6E73) : Color(hex: 0x8E8E93) }
-    var meterTrack: Color { trackBg }
+    var inkPrimary: Color { isDark ? Color(hex: 0xF5F5F5) : Color(hex: 0x111111) }
+    var inkSecondary: Color { isDark ? Color(hex: 0x888888) : Color(hex: 0x777777) }
+    var inkMeta: Color { isDark ? Color(hex: 0x777777) : Color(hex: 0x888888) }
+    var meterTrack: Color { isDark ? Color(hex: 0x252525) : Color(hex: 0xE2E2E2) }
 
     // Semantic status colors (crisp contrast on both Dark and Light surfaces)
     var statusGreen: Color { isDark ? Color(hex: 0x4ADE80) : Color(hex: 0x16A34A) }

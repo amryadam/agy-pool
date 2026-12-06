@@ -93,40 +93,39 @@ struct PopoverView: View {
                 HStack(spacing: 8) {
                     SunburstMark()
                         .stroke(
-                            theme.inkStrong,
+                            theme.inkPrimary,
                             style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
                         )
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
 
                     Text("AgyPoolBar")
-                        .font(.system(size: 14, weight: .semibold))
-                        .tracking(-0.15)
-                        .foregroundStyle(theme.inkStrong)
+                        .font(.system(size: 16, weight: .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(theme.inkPrimary)
 
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Circle()
                             .fill(headerDotColor)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 8, height: 8)
 
                         Text(store.summary.headerPill)
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(theme.inkSecondary)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
                     .background(theme.surfaceCard)
                     .clipShape(Capsule())
                     .overlay(
                         Capsule()
-                            .strokeBorder(theme.borderCard, lineWidth: 1)
+                            .strokeBorder(theme.borderRule, lineWidth: 1)
                     )
                 }
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 2) {
                     TopBarIconButton(
                         systemImage: "arrow.clockwise",
                         accessibilityLabel: "Refresh quota",
@@ -147,8 +146,8 @@ struct PopoverView: View {
                     )
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .frame(height: 52)
 
             Rectangle()
                 .fill(theme.borderSubtle)
@@ -162,20 +161,26 @@ struct PopoverView: View {
                 .fill(theme.borderSubtle)
                 .frame(height: 1)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 0) {
                 ForEach(PopoverTab.allCases) { tab in
-                    BottomTabButton(
-                        tab: tab,
-                        isSelected: store.selectedTab == tab,
-                        theme: theme
-                    ) {
+                    let isSelected = store.selectedTab == tab
+                    Button {
                         store.selectedTab = tab
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 16, weight: .medium))
+                            Text(tab.title)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkMeta)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
+            .frame(height: 58)
             .background(theme.ground)
         }
     }
@@ -184,40 +189,6 @@ struct PopoverView: View {
         let next = appearance.toggled
         appearanceRaw = next.rawValue
         store.showToast("\(next.displayName) appearance")
-    }
-}
-
-private struct BottomTabButton: View {
-    let tab: PopoverTab
-    let isSelected: Bool
-    let theme: Theme
-    let action: () -> Void
-
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: tab.systemImage)
-                    .font(.system(size: 12.5, weight: .medium))
-                Text(tab.title)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .foregroundStyle(isSelected || isHovering ? theme.inkStrong : theme.inkSecondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 32)
-            .background(
-                isSelected
-                    ? theme.tabActive
-                    : Color.clear
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovering = hovering
-        }
     }
 }
 
@@ -233,16 +204,12 @@ private struct TopBarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isHovering ? theme.inkStrong : theme.inkSecondary)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(isHovering ? theme.inkPrimary : theme.inkSecondary)
                 .rotationEffect(.degrees(rotationDegrees))
-                .frame(width: 28, height: 28)
+                .frame(width: 34, height: 34)
                 .background(isHovering ? theme.surfaceCard : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(isHovering ? theme.borderCard : Color.clear, lineWidth: 1)
-                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
