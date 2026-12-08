@@ -258,14 +258,19 @@ func runStatus(ctx context.Context, deps cliDeps) error {
 	}
 
 	fmt.Fprintf(deps.stdout, "Daemon: running (http://%s)\n", cfg.Listen.Admin)
+	if activeSummary := formatActiveSummary(statusResp.Active); activeSummary != "" {
+		fmt.Fprintf(deps.stdout, "Active: %s\n", activeSummary)
+	}
 	fmt.Fprintf(deps.stdout, "Active pins: %d\n", statusResp.ActivePins)
 	tw := tabwriter.NewWriter(deps.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PRIORITY\tALIAS\tEMAIL\tSTATUS\tCOOLDOWNS")
+	fmt.Fprintln(tw, "PRIORITY\tACTIVE\tALIAS\tEMAIL\tPINS\tSTATUS\tCOOLDOWNS")
 	for i, acct := range statusResp.Accounts {
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			i+1,
+			formatAccountActiveGroups(acct.Alias, statusResp.Active),
 			acct.Alias,
 			acct.Email,
+			acct.Pins,
 			formatAccountState(acct.AccountStatus),
 			formatCooldowns(acct.Cooldowns),
 		)
@@ -603,6 +608,40 @@ func reloadSuffix(reloaded bool) string {
 		return " (daemon reloaded)"
 	}
 	return ""
+}
+
+func formatActiveSummary(active map[router.ModelGroup]string) string {
+	if len(active) == 0 {
+		return ""
+	}
+	gemini := active[router.GroupGemini]
+	thirdParty := active[router.Group3P]
+	switch {
+	case gemini != "" && gemini == thirdParty:
+		return fmt.Sprintf("%s (gemini, 3p)", gemini)
+	case gemini != "" && thirdParty != "":
+		return fmt.Sprintf("gemini=%s, 3p=%s", gemini, thirdParty)
+	case gemini != "":
+		return fmt.Sprintf("gemini=%s", gemini)
+	case thirdParty != "":
+		return fmt.Sprintf("3p=%s", thirdParty)
+	default:
+		return ""
+	}
+}
+
+func formatAccountActiveGroups(alias string, active map[router.ModelGroup]string) string {
+	var groups []string
+	if active[router.GroupGemini] == alias {
+		groups = append(groups, string(router.GroupGemini))
+	}
+	if active[router.Group3P] == alias {
+		groups = append(groups, string(router.Group3P))
+	}
+	if len(groups) == 0 {
+		return "-"
+	}
+	return strings.Join(groups, ",")
 }
 
 func formatAccountState(acct router.AccountStatus) string {

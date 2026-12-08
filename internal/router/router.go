@@ -58,6 +58,7 @@ type AccountStatus struct {
 	Enabled   bool                     `json:"enabled"`
 	Suspended bool                     `json:"suspended"`
 	AuthError bool                     `json:"auth_error"`
+	Pins      int                      `json:"pins"`
 	Cooldowns map[ModelGroup]time.Time `json:"cooldowns,omitempty"`
 }
 
@@ -381,6 +382,11 @@ func (r *Router) Snapshot() ([]AccountStatus, int) {
 	now := r.now()
 	r.evictExpiredPinsLocked(now)
 
+	pinCounts := make(map[string]int, len(r.accounts))
+	for _, pin := range r.pins {
+		pinCounts[pin.alias]++
+	}
+
 	statuses := make([]AccountStatus, 0, len(r.accounts))
 	for _, acct := range r.accounts {
 		var activeCooldowns map[ModelGroup]time.Time
@@ -406,6 +412,7 @@ func (r *Router) Snapshot() ([]AccountStatus, int) {
 			Enabled:   acct.Enabled,
 			Suspended: r.suspended[acct.Alias],
 			AuthError: r.authErr[acct.Alias],
+			Pins:      pinCounts[acct.Alias],
 			Cooldowns: activeCooldowns,
 		})
 	}

@@ -136,6 +136,12 @@ func TestAdminStatusReturnsJSONSnapshot(t *testing.T) {
 	if got.Accounts[0].Alias != "primary" || !got.Accounts[0].Enabled || got.Accounts[0].Suspended || got.Accounts[0].AuthError {
 		t.Errorf("accounts[0] = %+v, unexpected state", got.Accounts[0])
 	}
+	if got.Accounts[0].Pins != 1 || got.Accounts[1].Pins != 0 {
+		t.Errorf("account pins = [%d, %d], want [1, 0]", got.Accounts[0].Pins, got.Accounts[1].Pins)
+	}
+	if got.Active[router.GroupGemini] != "primary" || got.Active[router.Group3P] != "primary" {
+		t.Errorf("StatusResponse.Active = %+v, want gemini=primary 3p=primary", got.Active)
+	}
 	if !got.Accounts[0].Cooldowns[router.Group3P].Equal(cooldownUntil) {
 		t.Errorf("accounts[0].Cooldowns[3p] = %v, want %v", got.Accounts[0].Cooldowns[router.Group3P], cooldownUntil)
 	}
@@ -146,6 +152,62 @@ func TestAdminStatusReturnsJSONSnapshot(t *testing.T) {
 
 	if got.Accounts[2].Alias != "disabled" || got.Accounts[2].Enabled || !got.Accounts[2].AuthError {
 		t.Errorf("accounts[2] = %+v, want disabled enabled=false auth_error=true", got.Accounts[2])
+	}
+}
+
+func TestAdminStatusActiveAccountsFollowsCooldownFailover(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+		{Alias: "backup", Email: "backup@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+
+	// Pin two conversations on primary, then fail one over to backup on gemini cooldown.
+	_, _ = rt.Select("conv-1", router.Group3P)
+	_, _ = rt.Select("conv-2", router.GroupGemini)
+	_, ok := rt.Failover("conv-2", "primary", router.GroupGemini, now.Add(4*time.Hour))
+	if !ok {
+		t.Fatalf("expected gemini failover to backup")
+	}
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Now:    func() time.Time { return now },
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	var got admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal /status: %v", err)
+	}
+
+	if got.Active[router.GroupGemini] != "backup" {
+		t.Errorf("Active[gemini] = %q, want %q", got.Active[router.GroupGemini], "backup")
+	}
+	if got.Active[router.Group3P] != "primary" {
+		t.Errorf("Active[3p] = %q, want %q", got.Active[router.Group3P], "primary")
+	}
+	if got.Accounts[0].Pins != 1 || got.Accounts[1].Pins != 1 {
+		t.Errorf("pins = [%d, %d], want [1, 1]", got.Accounts[0].Pins, got.Accounts[1].Pins)
+	}
+
+	// Put backup into an earlier gemini cooldown than primary; earliest-cooldown fallback selects backup.
+	rt.MarkCooldown("backup", router.GroupGemini, now.Add(1*time.Hour))
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/status", nil))
+
+	var got2 admin.StatusResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &got2); err != nil {
+		t.Fatalf("unmarshal /status (all cooling): %v", err)
+	}
+	if got2.Active[router.GroupGemini] != "backup" {
+		t.Errorf("Active[gemini] when all cooling = %q, want %q", got2.Active[router.GroupGemini], "backup")
 	}
 }
 

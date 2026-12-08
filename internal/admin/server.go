@@ -41,10 +41,11 @@ type AccountStatusView struct {
 // StatusResponse is the JSON payload returned by GET /status and control
 // mutation endpoints.
 type StatusResponse struct {
-	OK         bool                `json:"ok"`
-	ActivePins int                 `json:"active_pins"`
-	Accounts   []AccountStatusView `json:"accounts"`
-	Events     []events.Event      `json:"events"`
+	OK         bool                         `json:"ok"`
+	ActivePins int                          `json:"active_pins"`
+	Active     map[router.ModelGroup]string `json:"active,omitempty"`
+	Accounts   []AccountStatusView          `json:"accounts"`
+	Events     []events.Event               `json:"events"`
 }
 
 // Options configures the loopback admin HTTP handler.
@@ -170,9 +171,43 @@ func buildStatus(opts Options) StatusResponse {
 	return StatusResponse{
 		OK:         true,
 		ActivePins: activePins,
+		Active:     resolveActiveAccounts(views, opts.Now()),
 		Accounts:   views,
 		Events:     recent,
 	}
+}
+
+// resolveActiveAccounts determines which account currently serves each model
+// group using the same priority and earliest-cooldown fallback rules as Router.
+func resolveActiveAccounts(views []AccountStatusView, now time.Time) map[router.ModelGroup]string {
+	active := make(map[router.ModelGroup]string, 2)
+	for _, group := range []router.ModelGroup{router.GroupGemini, router.Group3P} {
+		var (
+			selected   string
+			earliestAt time.Time
+		)
+		for _, acct := range views {
+			if !acct.Enabled || acct.Suspended || acct.AuthError {
+				continue
+			}
+			until, cooling := acct.Cooldowns[group]
+			if !cooling || !until.After(now) {
+				selected = acct.Alias
+				break
+			}
+			if selected == "" || until.Before(earliestAt) {
+				selected = acct.Alias
+				earliestAt = until
+			}
+		}
+		if selected != "" {
+			active[group] = selected
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	return active
 }
 
 func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm *oauth.TokenManager) {
