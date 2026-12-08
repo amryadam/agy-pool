@@ -148,12 +148,17 @@ func TestCLIStatusOnlineAndOffline(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(admin.StatusResponse{
 				OK:         true,
 				ActivePins: 3,
+				Active: map[router.ModelGroup]string{
+					router.GroupGemini: "primary",
+					router.Group3P:     "third",
+				},
 				Accounts: []admin.AccountStatusView{
 					{
 						AccountStatus: router.AccountStatus{
 							Alias:   "primary",
 							Email:   "primary@example.com",
 							Enabled: true,
+							Pins:    2,
 							Cooldowns: map[router.ModelGroup]time.Time{
 								router.Group3P: resetAt,
 							},
@@ -165,6 +170,14 @@ func TestCLIStatusOnlineAndOffline(t *testing.T) {
 							Email:     "backup@example.com",
 							Enabled:   true,
 							Suspended: true,
+						},
+					},
+					{
+						AccountStatus: router.AccountStatus{
+							Alias:   "third",
+							Email:   "third@example.com",
+							Enabled: true,
+							Pins:    1,
 						},
 					},
 				},
@@ -200,7 +213,7 @@ func TestCLIStatusOnlineAndOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status (online): %v", err)
 	}
-	for _, want := range []string{"running", "Active pins: 3", "primary", "3p=", "backup", "suspended"} {
+	for _, want := range []string{"running", "Active: gemini=primary, 3p=third", "Active pins: 3", "ACTIVE", "PINS", "primary", "3p=", "backup", "suspended", "third"} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("online status missing %q:\n%s", want, stdout.String())
 		}

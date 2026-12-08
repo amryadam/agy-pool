@@ -6,14 +6,18 @@ struct PoolTabView: View {
     let theme: Theme
 
     private var activeAccount: AccountStatus? {
-        store.displayedStatus?.accounts.first
+        store.displayedStatus?.effectiveActiveAccount(for: "gemini", now: store.now)
+    }
+
+    private var active3PAlias: String? {
+        store.displayedStatus?.effectiveActiveAccount(for: "3p", now: store.now)?.alias
     }
 
     private var backupAccounts: [AccountStatus] {
-        guard let accounts = store.displayedStatus?.accounts, accounts.count > 1 else {
+        guard let status = store.displayedStatus else {
             return []
         }
-        return Array(accounts.dropFirst())
+        return status.backupAccounts(excluding: activeAccount?.alias)
     }
 
     private var firstReadyBackup: AccountStatus? {
@@ -60,13 +64,13 @@ struct PoolTabView: View {
                 )
             }
 
-            if let active = accounts.first,
+            if let active = store.status?.effectiveActiveAccount(for: "gemini", now: store.now),
                let cooldown = active.activeCooldown(now: store.now) {
                 let remaining = CountdownFormatter.format(until: cooldown.until, now: store.now)
                 let backup = firstReadyBackup
                 return AlertBannerModel(
                     tone: .amber,
-                    message: "\(active.alias) cooling down · \(remaining)",
+                    message: "\(active.alias) cooling down (\(cooldown.group)) · \(remaining)",
                     actionTitle: backup != nil ? "Switch" : nil,
                     action: backup.map { target in
                         { Task { await store.switchAccount(alias: target.alias) } }
@@ -133,6 +137,7 @@ struct PoolTabView: View {
                         ForEach(backupAccounts) { account in
                             BackupAccountRow(
                                 account: account,
+                                isActive3P: active3PAlias == account.alias && activeAccount?.alias != account.alias,
                                 now: store.now,
                                 isOnline: store.isOnline,
                                 isBusy: store.isBusy,
@@ -264,11 +269,19 @@ private struct ActiveAccountHeroCard: View {
         ("Claude/GPT wk", "3p-weekly", "3p"),
     ]
 
+    private var heroLimitingQuota: (percent: Int, label: String)? {
+        account.limitingGeminiQuota()
+    }
+
     private var heroPercentText: String {
-        if let pct = account.percent(for: "gemini-5h") {
-            return "\(pct)%"
+        if let quota = heroLimitingQuota {
+            return "\(quota.percent)%"
         }
         return "—"
+    }
+
+    private var heroPercentLabel: String {
+        heroLimitingQuota?.label ?? "gemini 5h"
     }
 
     var body: some View {
@@ -309,7 +322,7 @@ private struct ActiveAccountHeroCard: View {
                         .foregroundStyle(theme.activeCardInk)
                         .lineLimit(1)
 
-                    Text("gemini 5h")
+                    Text(heroPercentLabel)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(theme.activeCardMuted)
                 }
@@ -458,6 +471,7 @@ private struct EmptyPoolHeroCard: View {
 
 private struct BackupAccountRow: View {
     let account: AccountStatus
+    var isActive3P = false
     let now: Date
     let isOnline: Bool
     let isBusy: Bool
@@ -497,7 +511,7 @@ private struct BackupAccountRow: View {
             return "Disabled"
         }
         if let cooldown = account.activeCooldown(now: now) {
-            return "Cooling down · \(CountdownFormatter.format(until: cooldown.until, now: now))"
+            return "Cooling down (\(cooldown.group)) · \(CountdownFormatter.format(until: cooldown.until, now: now))"
         }
         return nil
     }
@@ -531,6 +545,16 @@ private struct BackupAccountRow: View {
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(theme.inkPrimary)
                                     .lineLimit(1)
+
+                                if isActive3P {
+                                    Text("3p")
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(theme.statusGreen)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(theme.statusGreen.opacity(0.12))
+                                        .clipShape(Capsule())
+                                }
 
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 9, weight: .semibold))

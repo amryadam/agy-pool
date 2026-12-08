@@ -10,6 +10,10 @@ struct PoolModelsTests {
         {
           "ok": true,
           "active_pins": 3,
+          "active": {
+            "gemini": "backup",
+            "3p": "primary"
+          },
           "accounts": [
             {
               "alias": "primary",
@@ -17,6 +21,7 @@ struct PoolModelsTests {
               "enabled": true,
               "suspended": false,
               "auth_error": false,
+              "pins": 2,
               "cooldowns": {
                 "gemini": "2026-12-06T12:13:14.250000Z"
               },
@@ -82,11 +87,14 @@ struct PoolModelsTests {
         let decoded = try PoolJSON.makeDecoder().decode(StatusResponse.self, from: Data(json.utf8))
         #expect(decoded.ok == true)
         #expect(decoded.activePins == 3)
+        #expect(decoded.active["gemini"] == "backup")
+        #expect(decoded.active["3p"] == "primary")
         #expect(decoded.accounts.count == 2)
         #expect(decoded.events.count == 2)
 
         let primary = try #require(decoded.accounts.first)
         #expect(primary.id == "primary")
+        #expect(primary.pins == 2)
         #expect(primary.email == "primary@example.com")
         #expect(primary.percent(for: "gemini-5h") == 72)
         #expect(primary.percent(for: "gemini-weekly") == 92)
@@ -256,6 +264,53 @@ struct MenuBarSummaryTests {
         #expect(authSummary.state == .alert)
         #expect(authSummary.label == "primary !")
         #expect(authSummary.headerPill == "auth alert")
+    }
+
+    @Test("Follows failover target and uses limiting Gemini quota in menu bar summary")
+    func deriveFailoverAndLimitingQuota() throws {
+        let now = try #require(PoolJSON.parseRFC3339("2026-12-06T12:00:00Z"))
+        let primary = AccountStatus(
+            alias: "primary",
+            email: "primary@example.com",
+            enabled: true,
+            cooldowns: ["gemini": now.addingTimeInterval(4 * 86400)],
+            quota: AccountQuota(
+                fetchedAt: now,
+                buckets: [
+                    BucketSnapshot(bucketID: "gemini-5h", window: "5h", remainingFraction: 0.42),
+                    BucketSnapshot(bucketID: "gemini-weekly", window: "weekly", remainingFraction: 0.0),
+                ]
+            )
+        )
+        let backup = AccountStatus(
+            alias: "backup",
+            email: "backup@example.com",
+            enabled: true,
+            quota: AccountQuota(
+                fetchedAt: now,
+                buckets: [
+                    BucketSnapshot(bucketID: "gemini-5h", window: "5h", remainingFraction: 1.0),
+                    BucketSnapshot(bucketID: "gemini-weekly", window: "weekly", remainingFraction: 0.59),
+                ]
+            )
+        )
+        let status = StatusResponse(
+            ok: true,
+            activePins: 5,
+            active: ["gemini": "backup", "3p": "primary"],
+            accounts: [primary, backup]
+        )
+
+        let summary = MenuBarSummary.derive(from: status, now: now)
+        #expect(summary.state == .active)
+        #expect(summary.activeAccount == backup)
+        #expect(summary.backupAccounts == [primary])
+        #expect(summary.label == "backup 59%")
+        #expect(summary.headerPill == "5 pins")
+        #expect(primary.limitingGeminiQuota()?.percent == 0)
+        #expect(primary.limitingGeminiQuota()?.label == "gemini wk")
+        #expect(backup.limitingGeminiQuota()?.percent == 59)
+        #expect(backup.limitingGeminiQuota()?.label == "gemini wk")
     }
 }
 

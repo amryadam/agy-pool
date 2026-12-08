@@ -34,17 +34,20 @@ public enum PoolJSON {
 public struct StatusResponse: Codable, Sendable, Equatable {
     public let ok: Bool
     public let activePins: Int
+    public let active: [String: String]
     public let accounts: [AccountStatus]
     public let events: [PoolEvent]
 
     public init(
         ok: Bool,
         activePins: Int,
+        active: [String: String] = [:],
         accounts: [AccountStatus],
         events: [PoolEvent] = []
     ) {
         self.ok = ok
         self.activePins = activePins
+        self.active = active
         self.accounts = accounts
         self.events = events
     }
@@ -52,6 +55,7 @@ public struct StatusResponse: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case ok
         case activePins = "active_pins"
+        case active
         case accounts
         case events
     }
@@ -60,8 +64,39 @@ public struct StatusResponse: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = try container.decode(Bool.self, forKey: .ok)
         activePins = try container.decodeIfPresent(Int.self, forKey: .activePins) ?? 0
+        active = try container.decodeIfPresent([String: String].self, forKey: .active) ?? [:]
         accounts = try container.decodeIfPresent([AccountStatus].self, forKey: .accounts) ?? []
         events = try container.decodeIfPresent([PoolEvent].self, forKey: .events) ?? []
+    }
+
+    public func effectiveActiveAccount(for group: String = "gemini", now: Date = Date()) -> AccountStatus? {
+        if let alias = active[group],
+           let match = accounts.first(where: { $0.alias == alias }) {
+            return match
+        }
+
+        var earliestAccount: AccountStatus?
+        var earliestUntil: Date?
+        for account in accounts {
+            guard account.enabled, !account.suspended, !account.authError else {
+                continue
+            }
+            if let until = account.cooldowns?[group], until > now {
+                if earliestAccount == nil || until < (earliestUntil ?? .distantFuture) {
+                    earliestAccount = account
+                    earliestUntil = until
+                }
+                continue
+            }
+            return account
+        }
+
+        return earliestAccount ?? accounts.first
+    }
+
+    public func backupAccounts(excluding activeAlias: String?) -> [AccountStatus] {
+        guard let activeAlias else { return accounts }
+        return accounts.filter { $0.alias != activeAlias }
     }
 }
 
@@ -73,6 +108,7 @@ public struct AccountStatus: Codable, Sendable, Equatable, Identifiable {
     public let enabled: Bool
     public let suspended: Bool
     public let authError: Bool
+    public let pins: Int
     public let cooldowns: [String: Date]?
     public let quota: AccountQuota?
 
@@ -82,6 +118,7 @@ public struct AccountStatus: Codable, Sendable, Equatable, Identifiable {
         enabled: Bool,
         suspended: Bool = false,
         authError: Bool = false,
+        pins: Int = 0,
         cooldowns: [String: Date]? = nil,
         quota: AccountQuota? = nil
     ) {
@@ -90,6 +127,7 @@ public struct AccountStatus: Codable, Sendable, Equatable, Identifiable {
         self.enabled = enabled
         self.suspended = suspended
         self.authError = authError
+        self.pins = pins
         self.cooldowns = cooldowns
         self.quota = quota
     }
@@ -100,8 +138,21 @@ public struct AccountStatus: Codable, Sendable, Equatable, Identifiable {
         case enabled
         case suspended
         case authError = "auth_error"
+        case pins
         case cooldowns
         case quota
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        alias = try container.decode(String.self, forKey: .alias)
+        email = try container.decode(String.self, forKey: .email)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        suspended = try container.decodeIfPresent(Bool.self, forKey: .suspended) ?? false
+        authError = try container.decodeIfPresent(Bool.self, forKey: .authError) ?? false
+        pins = try container.decodeIfPresent(Int.self, forKey: .pins) ?? 0
+        cooldowns = try container.decodeIfPresent([String: Date].self, forKey: .cooldowns)
+        quota = try container.decodeIfPresent(AccountQuota.self, forKey: .quota)
     }
 
     public func bucket(for id: String) -> BucketSnapshot? {
@@ -110,6 +161,24 @@ public struct AccountStatus: Codable, Sendable, Equatable, Identifiable {
 
     public func percent(for id: String) -> Int? {
         bucket(for: id)?.percent
+    }
+
+    public func limitingGeminiQuota() -> (percent: Int, label: String)? {
+        let fiveHour = percent(for: "gemini-5h")
+        let weekly = percent(for: "gemini-weekly")
+        switch (fiveHour, weekly) {
+        case let (h?, w?):
+            if w < h {
+                return (w, "gemini wk")
+            }
+            return (h, "gemini 5h")
+        case let (h?, nil):
+            return (h, "gemini 5h")
+        case let (nil, w?):
+            return (w, "gemini wk")
+        case (nil, nil):
+            return nil
+        }
     }
 
     public func activeCooldown(now: Date = Date()) -> (group: String, until: Date)? {
@@ -367,8 +436,8 @@ public struct MenuBarSummary: Sendable, Equatable {
             )
         }
 
-        let activeAccount = status.accounts.first
-        let backupAccounts = Array(status.accounts.dropFirst())
+        let activeAccount = status.effectiveActiveAccount(for: "gemini", now: now)
+        let backupAccounts = status.backupAccounts(excluding: activeAccount?.alias)
         let hasSuspended = status.accounts.contains { $0.suspended }
         let hasAuthError = status.accounts.contains { $0.authError }
         let hasAlert = hasSuspended || hasAuthError
@@ -385,8 +454,8 @@ public struct MenuBarSummary: Sendable, Equatable {
         let label: String = if let activeAccount {
             if state == .alert {
                 "\(activeAccount.alias) !"
-            } else if let pct = activeAccount.percent(for: "gemini-5h") {
-                "\(activeAccount.alias) \(pct)%"
+            } else if let limiting = activeAccount.limitingGeminiQuota() {
+                "\(activeAccount.alias) \(limiting.percent)%"
             } else {
                 activeAccount.alias
             }
