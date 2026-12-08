@@ -1,9 +1,10 @@
 // Package service manages the macOS launchd LaunchAgent and fail-open agy wrapper shim.
 //
 //     agy (wrapper in ~/.local/share/agy-pool/bin/agy)
+//       -> unset AICODE_ENDPOINT_URL (keeps /voice live gRPC on TLS)
 //       -> curl --max-time 0.2 http://<admin>/healthz
-//            |-- 200 OK -> export CLOUD_CODE_URL + AICODE_ENDPOINT_URL
-//            +-- error  -> unset both (fail-open direct to Google)
+//            |-- 200 OK -> export CLOUD_CODE_URL
+//            +-- error  -> unset CLOUD_CODE_URL (fail-open direct)
 //       -> exec real agy "$@"
 package service
 
@@ -55,9 +56,11 @@ func RenderPlist(binaryPath, logDir string) string {
 }
 
 // RenderWrapper renders a POSIX sh fail-open wrapper script that routes agy
-// through agy-pool when the admin health check succeeds within 200ms and falls
-// back directly to Google otherwise.
-func RenderWrapper(realAgyPath, adminAddr, cloudCodeAddr, aiCodeAddr string) string {
+// Cloud Code traffic through agy-pool when the admin health check succeeds
+// within 200ms and falls back directly to Google otherwise. It always unsets
+// AICODE_ENDPOINT_URL so agy's mandatory-TLS gRPC features (such as /voice live)
+// connect directly to aicode.googleapis.com:443.
+func RenderWrapper(realAgyPath, adminAddr, cloudCodeAddr string) string {
 	realAgyPath = strings.TrimSpace(realAgyPath)
 	if realAgyPath == "" {
 		realAgyPath = "$HOME/.local/bin/agy"
@@ -67,18 +70,18 @@ func RenderWrapper(realAgyPath, adminAddr, cloudCodeAddr, aiCodeAddr string) str
 
 	adminURL := ensureHTTPURL(adminAddr, store.DefaultAdminListen)
 	cloudURL := ensureHTTPURL(cloudCodeAddr, store.DefaultCloudCodeListen)
-	aiURL := ensureHTTPURL(aiCodeAddr, store.DefaultAICodeListen)
 
 	return fmt.Sprintf(`#!/bin/sh
-# Fail-open wrapper: route through agy-pool when healthy, otherwise direct to Google.
+# Fail-open wrapper: route Cloud Code through agy-pool when healthy, otherwise direct to Google.
+# Leave AICODE_ENDPOINT_URL unset so agy's mandatory-TLS gRPC streams (/voice live) hit Google directly.
+unset AICODE_ENDPOINT_URL
 if curl -sf --max-time 0.2 "%s/healthz" >/dev/null 2>&1; then
   export CLOUD_CODE_URL="%s"
-  export AICODE_ENDPOINT_URL="%s"
 else
-  unset CLOUD_CODE_URL AICODE_ENDPOINT_URL
+  unset CLOUD_CODE_URL
 fi
 exec "${AGY_POOL_REAL_AGY:-%s}" "$@"
-`, adminURL, cloudURL, aiURL, realAgyPath)
+`, adminURL, cloudURL, realAgyPath)
 }
 
 // Install writes the launchd plist and executable fail-open wrapper under homeDir,
@@ -121,7 +124,6 @@ func Install(binaryPath, homeDir string, runLaunchctl func(args ...string) error
 		realAgyPath,
 		store.DefaultAdminListen,
 		store.DefaultCloudCodeListen,
-		store.DefaultAICodeListen,
 	)
 	if err := os.WriteFile(wrapperPath, []byte(wrapperContent), 0o755); err != nil {
 		return "", "", fmt.Errorf("service: write wrapper %q: %w", wrapperPath, err)

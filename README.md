@@ -9,7 +9,7 @@ Existing account switchers replace the active macOS Keychain entry and terminate
 `agy-pool` sits on loopback HTTP in front of `agy`'s upstream Google endpoints and swaps `Authorization: Bearer` tokens transparently per request:
 
 - **Cloud Code proxy (`127.0.0.1:8317`)** forwards to `https://daily-cloudcode-pa.googleapis.com`.
-- **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com`.
+- **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com` (left unset by the default `agy` wrapper so `/voice live` gRPC connects over Google TLS directly).
 - **Admin API (`127.0.0.1:8319`)** serves `/healthz`, `/status`, and `/reload` on loopback.
 
 Requests use fill-first account selection with per-conversation (`cascade_id`) stickiness, independent per-group (`gemini` vs `3p`) cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.

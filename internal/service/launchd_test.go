@@ -1,7 +1,10 @@
 package service
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,21 +41,73 @@ func TestRenderWrapperFailOpenScript(t *testing.T) {
 		"/opt/agy/bin/agy",
 		"127.0.0.1:8319",
 		"127.0.0.1:8317",
-		"127.0.0.1:8318",
 	)
 
 	checks := []string{
 		"#!/bin/sh",
+		"unset AICODE_ENDPOINT_URL",
 		`curl -sf --max-time 0.2 "http://127.0.0.1:8319/healthz"`,
 		`export CLOUD_CODE_URL="http://127.0.0.1:8317"`,
-		`export AICODE_ENDPOINT_URL="http://127.0.0.1:8318"`,
-		"unset CLOUD_CODE_URL AICODE_ENDPOINT_URL",
+		"unset CLOUD_CODE_URL",
 		`exec "${AGY_POOL_REAL_AGY:-/opt/agy/bin/agy}" "$@"`,
 	}
 	for _, want := range checks {
 		if !strings.Contains(script, want) {
 			t.Errorf("RenderWrapper() missing %q\ngot:\n%s", want, script)
 		}
+	}
+	if strings.Contains(script, "export AICODE_ENDPOINT_URL") {
+		t.Errorf("RenderWrapper() must not export AICODE_ENDPOINT_URL\ngot:\n%s", script)
+	}
+}
+
+func TestRenderedWrapperRuntimeEnv(t *testing.T) {
+	t.Parallel()
+
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer healthSrv.Close()
+
+	runWrapper := func(t *testing.T, adminAddr string) string {
+		t.Helper()
+		scriptPath := filepath.Join(t.TempDir(), "agy")
+		script := RenderWrapper("/nonexistent/agy", adminAddr, "127.0.0.1:8317")
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write wrapper: %v", err)
+		}
+		cmd := exec.Command(scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGY_POOL_REAL_AGY=/usr/bin/env",
+			"CLOUD_CODE_URL=http://stale.example",
+			"AICODE_ENDPOINT_URL=http://127.0.0.1:8318",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("run wrapper: %v\noutput:\n%s", err, string(out))
+		}
+		return string(out)
+	}
+
+	healthyEnv := runWrapper(t, healthSrv.URL)
+	if !strings.Contains(healthyEnv, "CLOUD_CODE_URL=http://127.0.0.1:8317\n") {
+		t.Errorf("healthy wrapper missing CLOUD_CODE_URL\nenv:\n%s", healthyEnv)
+	}
+	if strings.Contains(healthyEnv, "AICODE_ENDPOINT_URL=") {
+		t.Errorf("healthy wrapper leaked AICODE_ENDPOINT_URL\nenv:\n%s", healthyEnv)
+	}
+
+	healthSrv.Close()
+	unhealthyEnv := runWrapper(t, healthSrv.URL)
+	if strings.Contains(unhealthyEnv, "CLOUD_CODE_URL=") {
+		t.Errorf("unhealthy wrapper leaked CLOUD_CODE_URL\nenv:\n%s", unhealthyEnv)
+	}
+	if strings.Contains(unhealthyEnv, "AICODE_ENDPOINT_URL=") {
+		t.Errorf("unhealthy wrapper leaked AICODE_ENDPOINT_URL\nenv:\n%s", unhealthyEnv)
 	}
 }
 
