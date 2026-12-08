@@ -824,7 +824,8 @@ func TestProxyEmitsFailoverCooldownSuspendedAndObservesUA(t *testing.T) {
 		if r.URL.Path == "/v1internal:retrieveUserQuotaSummary" {
 			lastQuotaUA.Store(r.Header.Get("User-Agent"))
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":"2026-12-06T15:00:00Z"}]}]}`))
+			resetAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+			_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":"` + resetAt + `"}]}]}`))
 			return
 		}
 		switch r.Header.Get("Authorization") {
