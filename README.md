@@ -56,7 +56,12 @@ agy-pool accounts capture secondary
 agy-pool service install
 ```
 
-4. Ensure `~/.local/share/agy-pool/bin` appears before `~/.local/bin` in your `PATH` so `agy` routes through `agy-pool` when the daemon is running and falls back directly to Google when stopped.
+4. Ensure `~/.local/share/agy-pool/bin` appears before `~/.local/bin` in your `PATH`, and source `~/.local/share/agy-pool/env.sh` from `~/.zprofile` so direct `~/.local/bin/agy` invocations also route through `agy-pool` when the daemon is running and fall back directly to Google when stopped:
+
+```shell
+export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"
+[ -r "$HOME/.local/share/agy-pool/env.sh" ] && . "$HOME/.local/share/agy-pool/env.sh"
+```
 
 ## CLI Commands
 
