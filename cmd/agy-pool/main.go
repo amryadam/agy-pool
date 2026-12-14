@@ -76,6 +76,10 @@ func defaultDeps() cliDeps {
 	if resolved, err := filepath.EvalSymlinks(binPath); err == nil {
 		binPath = resolved
 	}
+	var runLaunchctl func(args ...string) error
+	if runtime.GOOS == "darwin" {
+		runLaunchctl = service.DefaultRunLaunchctl
+	}
 	return cliDeps{
 		stdout:            os.Stdout,
 		stderr:            os.Stderr,
@@ -83,6 +87,7 @@ func defaultDeps() cliDeps {
 		homeDir:           homeDir,
 		binaryPath:        binPath,
 		httpClient:        &http.Client{Timeout: 30 * time.Second},
+		runLaunchctl:      runLaunchctl,
 		tokenEndpoint:     oauth.DefaultTokenEndpoint,
 		tokenInfoEndpoint: oauth.DefaultTokenInfoEndpoint,
 	}
@@ -222,13 +227,27 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	go serve("aicode", aiHTTP, aiLn)
 	go serve("admin", adminHTTP, adminLn)
 
+	if deps.runLaunchctl != nil {
+		if err := service.SetLaunchdEnv(cloudLn.Addr().String(), deps.runLaunchctl); err != nil {
+			fmt.Fprintf(deps.stderr, "warning: publish launchd env: %v\n", err)
+		}
+	}
+
 	var serveErr error
 	select {
 	case <-ctx.Done():
 	case serveErr = <-errCh:
 	}
 
-	// 4. Gracefully shut down background refresh and all three HTTP servers.
+	// 4. Clear launchd env while listeners are still bound so kickstart -k
+	// serializes old unsetenv before the replacement process binds and calls setenv.
+	if deps.runLaunchctl != nil {
+		if err := service.UnsetLaunchdEnv(deps.runLaunchctl); err != nil {
+			fmt.Fprintf(deps.stderr, "warning: clear launchd env: %v\n", err)
+		}
+	}
+
+	// 5. Gracefully shut down background refresh and all three HTTP servers.
 	cancelBg()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
@@ -534,8 +553,10 @@ func runService(args []string, deps cliDeps) error {
 		}
 		fmt.Fprintf(deps.stdout, "Installed LaunchAgent: %s\n", plistPath)
 		fmt.Fprintf(deps.stdout, "Installed wrapper:     %s\n", wrapperPath)
-		fmt.Fprintln(deps.stdout, "\nAdd the wrapper directory ahead of ~/.local/bin in your shell profile:")
+		fmt.Fprintf(deps.stdout, "Installed env hook:    %s\n", service.EnvHookPath(deps.homeDir))
+		fmt.Fprintln(deps.stdout, "\nAdd the wrapper directory and fail-open env hook to your shell profile (~/.zprofile):")
 		fmt.Fprintln(deps.stdout, `  export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"`)
+		fmt.Fprintln(deps.stdout, `  [ -r "$HOME/.local/share/agy-pool/env.sh" ] && . "$HOME/.local/share/agy-pool/env.sh"`)
 		return nil
 	case "uninstall":
 		if err := service.Uninstall(deps.homeDir, deps.runLaunchctl); err != nil {

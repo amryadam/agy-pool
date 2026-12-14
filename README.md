@@ -9,7 +9,7 @@ Existing account switchers replace the active macOS Keychain entry and terminate
 `agy-pool` sits on loopback HTTP in front of `agy`'s upstream Google endpoints and swaps `Authorization: Bearer` tokens transparently per request:
 
 - **Cloud Code proxy (`127.0.0.1:8317`)** forwards to `https://daily-cloudcode-pa.googleapis.com`.
-- **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com`.
+- **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com` (left unset by the default `agy` wrapper so `/voice live` gRPC connects over Google TLS directly).
 - **Admin API (`127.0.0.1:8319`)** serves `/healthz`, `/status`, and `/reload` on loopback.
 
 Requests use fill-first account selection with per-conversation (`cascade_id`) stickiness, independent per-group (`gemini` vs `3p`) cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.
@@ -56,7 +56,12 @@ agy-pool accounts capture secondary
 agy-pool service install
 ```
 
-4. Ensure `~/.local/share/agy-pool/bin` appears before `~/.local/bin` in your `PATH` so `agy` routes through `agy-pool` when the daemon is running and falls back directly to Google when stopped.
+4. Ensure `~/.local/share/agy-pool/bin` appears before `~/.local/bin` in your `PATH`, and source `~/.local/share/agy-pool/env.sh` from `~/.zprofile` so direct `~/.local/bin/agy` invocations also route through `agy-pool` when the daemon is running and fall back directly to Google when stopped:
+
+```shell
+export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"
+[ -r "$HOME/.local/share/agy-pool/env.sh" ] && . "$HOME/.local/share/agy-pool/env.sh"
+```
 
 ## CLI Commands
 

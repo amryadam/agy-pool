@@ -344,6 +344,9 @@ func TestCLIServiceInstallPrintsPathSnippet(t *testing.T) {
 	if !strings.Contains(stdout.String(), `export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"`) {
 		t.Errorf("service install output missing PATH snippet:\n%s", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), `[ -r "$HOME/.local/share/agy-pool/env.sh" ] && . "$HOME/.local/share/agy-pool/env.sh"`) {
+		t.Errorf("service install output missing env.sh source snippet:\n%s", stdout.String())
+	}
 }
 
 func TestCLIServeStartsAndShutsDownCleanly(t *testing.T) {
@@ -418,6 +421,115 @@ func TestCLIServeStartsAndShutsDownCleanly(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not shut down within 5s")
+	}
+}
+
+func TestCLIServeManagesLaunchdEnvAroundListeners(t *testing.T) {
+	t.Parallel()
+
+	freeAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen :0: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+
+	cloudAddr := freeAddr()
+	aiAddr := freeAddr()
+	adminAddr := freeAddr()
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.Listen.CloudCode = cloudAddr
+	cfg.Listen.AICode = aiAddr
+	cfg.Listen.Admin = adminAddr
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	var calls [][]string
+	var unsetWhileListening atomic.Bool
+	spyLaunchctl := func(args ...string) error {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) == 2 && args[0] == "unsetenv" && args[1] == "CLOUD_CODE_URL" {
+			// Verify the Cloud Code listener is still bound when unsetenv runs
+			// so kickstart -k restarts cannot race old unsetenv after new setenv.
+			if conn, err := net.DialTimeout("tcp", cloudAddr, 200*time.Millisecond); err == nil {
+				_ = conn.Close()
+				unsetWhileListening.Store(true)
+			}
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"serve"}, cliDeps{
+			stdout:       &stdout,
+			stderr:       &stderr,
+			configDir:    cfgDir,
+			homeDir:      t.TempDir(),
+			runLaunchctl: spyLaunchctl,
+		})
+	}()
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(3 * time.Second)
+	healthy := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + adminAddr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				healthy = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !healthy {
+		cancel()
+		t.Fatalf("daemon did not become healthy on %s (serve err=%v)", adminAddr, <-done)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not shut down within 5s")
+	}
+
+	wantSet := "setenv CLOUD_CODE_URL http://" + cloudAddr
+	wantUnset := "unsetenv CLOUD_CODE_URL"
+	setIdx, unsetIdx := -1, -1
+	for i, c := range calls {
+		joined := strings.Join(c, " ")
+		if joined == wantSet && setIdx == -1 {
+			setIdx = i
+		}
+		if joined == wantUnset {
+			unsetIdx = i
+		}
+	}
+	if setIdx == -1 || unsetIdx == -1 || unsetIdx <= setIdx {
+		t.Fatalf("launchctl calls = %v, want %q followed by %q", calls, wantSet, wantUnset)
+	}
+	if !unsetWhileListening.Load() {
+		t.Errorf("expected CLOUD_CODE_URL unsetenv to run while Cloud Code listener was still bound")
 	}
 }
 
