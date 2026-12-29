@@ -1,8 +1,11 @@
 package quota
 
 import (
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/amryadam/agy-pool/internal/router"
 )
 
 // BucketSnapshot holds the remaining fraction and optional reset time for one
@@ -96,6 +99,73 @@ func (c *Cache) MarkRefreshed(t time.Time) {
 	c.mu.Lock()
 	c.lastRefresh = t.UTC()
 	c.mu.Unlock()
+}
+
+// LookupGroupQuota returns the cached weekly and 5h buckets for (alias, group).
+//
+// Locking: acquires c.mu.RLock and clones ResetTime pointers so callers cannot
+// mutate cached timestamps.
+func (c *Cache) LookupGroupQuota(alias string, group router.ModelGroup) (router.GroupQuota, bool) {
+	if c == nil || alias == "" {
+		return router.GroupQuota{}, false
+	}
+
+	c.mu.RLock()
+	q, ok := c.entries[alias]
+	if !ok {
+		c.mu.RUnlock()
+		return router.GroupQuota{}, false
+	}
+
+	prefix := groupBucketPrefix(group)
+	out := router.GroupQuota{
+		FetchedAt: q.FetchedAt,
+	}
+	for _, b := range q.Buckets {
+		bucketID := strings.ToLower(b.BucketID)
+		if !strings.HasPrefix(bucketID, prefix) {
+			continue
+		}
+		switch bucketWindow(b.Window, bucketID) {
+		case "weekly":
+			out.Weekly = cloneBucketQuota(b)
+		case "5h":
+			out.FiveHour = cloneBucketQuota(b)
+		}
+	}
+	c.mu.RUnlock()
+
+	if out.Weekly == nil && out.FiveHour == nil {
+		return router.GroupQuota{}, false
+	}
+	return out, true
+}
+
+func bucketWindow(window, lowerBucketID string) string {
+	win := strings.ToLower(strings.TrimSpace(window))
+	if win != "" {
+		return win
+	}
+	switch {
+	case strings.HasSuffix(lowerBucketID, "-weekly"):
+		return "weekly"
+	case strings.HasSuffix(lowerBucketID, "-5h"):
+		return "5h"
+	default:
+		return ""
+	}
+}
+
+func cloneBucketQuota(b BucketSnapshot) *router.BucketQuota {
+	var reset *time.Time
+	if b.ResetTime != nil {
+		ts := *b.ResetTime
+		reset = &ts
+	}
+	return &router.BucketQuota{
+		RemainingFraction: b.RemainingFraction,
+		ResetTime:         reset,
+	}
 }
 
 func cloneAccountQuota(q AccountQuota) AccountQuota {
