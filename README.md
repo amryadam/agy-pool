@@ -12,7 +12,8 @@ Existing account switchers replace the active macOS Keychain entry and terminate
 - **AICode proxy (`127.0.0.1:8318`)** forwards to `https://aicode.googleapis.com` (left unset by the default `agy` wrapper so `/voice live` gRPC connects over Google TLS directly).
 - **Admin API (`127.0.0.1:8319`)** serves `/healthz`, `/status`, and `/reload` on loopback.
 
-Requests use fill-first account selection with per-conversation (`cascade_id`) stickiness, independent per-group (`gemini` vs `3p`) cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.
+Requests use weekly-first smart account ranking per model group (`gemini` vs `3p`) — preferring eligible accounts with usable quota whose ticking weekly window resets soonest, then soonest ticking 5-hour window, with `config.json` order as tiebreaker — alongside 24-hour per-conversation (`cascade_id`) stickiness, independent per-group cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.
+Manual switches (`POST /accounts/switch` or the menu bar **Switch** button) override smart ranking for both groups until that group enters cooldown, or until the account is suspended, gets an auth error, is disabled/removed, `POST /reload` runs, or the daemon restarts.
 
 ## Disclaimer
 
@@ -67,10 +68,10 @@ export PATH="$HOME/.local/share/agy-pool/bin:$HOME/.local/bin:$PATH"
 
 ```shell
 agy-pool serve                             # Run both proxies and local admin API (used by launchd)
-agy-pool status                            # Show daemon health, accounts in priority order, cooldowns, active pins
+agy-pool status                            # Show daemon health, active accounts, Gemini-ranked order, cooldowns, pins
 agy-pool accounts capture <alias>          # Capture currently signed-in agy account from macOS Keychain
 agy-pool accounts list                     # List configured accounts and auth status
-agy-pool accounts order <a1> <a2> ...      # Set fill-first priority order
+agy-pool accounts order <a1> <a2> ...      # Set tiebreaker priority order in config.json (clears manual switch on reload)
 agy-pool accounts enable <alias>           # Re-include an account in routing
 agy-pool accounts disable <alias>          # Temporarily exclude an account from routing
 agy-pool accounts remove <alias>           # Remove an account and its stored tokens

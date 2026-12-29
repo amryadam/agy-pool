@@ -140,16 +140,30 @@ func buildStatus(opts Options) StatusResponse {
 	var (
 		rawAccounts []router.AccountStatus
 		activePins  int
+		active      map[router.ModelGroup]string
 	)
+	now := opts.Now()
 	if opts.Router != nil {
-		rawAccounts, activePins = opts.Router.Snapshot()
+		rawAccounts, activePins = opts.Router.SnapshotForGroup(router.GroupGemini)
+		mergeTokenAuthErrors(rawAccounts, opts.Tokens)
+		rawAccounts = partitionEligibleFirst(rawAccounts, router.GroupGemini, now)
+
+		active = make(map[router.ModelGroup]string, 2)
+		if alias := resolveActiveAccountForGroup(rawAccounts, router.GroupGemini, now); alias != "" {
+			active[router.GroupGemini] = alias
+		}
+		thirdPartyAccounts, _ := opts.Router.SnapshotForGroup(router.Group3P)
+		mergeTokenAuthErrors(thirdPartyAccounts, opts.Tokens)
+		if alias := resolveActiveAccountForGroup(thirdPartyAccounts, router.Group3P, now); alias != "" {
+			active[router.Group3P] = alias
+		}
+		if len(active) == 0 {
+			active = nil
+		}
 	}
 
 	views := make([]AccountStatusView, len(rawAccounts))
 	for i, acct := range rawAccounts {
-		if opts.Tokens != nil && opts.Tokens.HasAuthError(acct.Alias) {
-			acct.AuthError = true
-		}
 		view := AccountStatusView{AccountStatus: acct}
 		if opts.Cache != nil {
 			if q, ok := opts.Cache.Get(acct.Alias); ok {
@@ -171,43 +185,61 @@ func buildStatus(opts Options) StatusResponse {
 	return StatusResponse{
 		OK:         true,
 		ActivePins: activePins,
-		Active:     resolveActiveAccounts(views, opts.Now()),
+		Active:     active,
 		Accounts:   views,
 		Events:     recent,
 	}
 }
 
-// resolveActiveAccounts determines which account currently serves each model
-// group using the same priority and earliest-cooldown fallback rules as Router.
-func resolveActiveAccounts(views []AccountStatusView, now time.Time) map[router.ModelGroup]string {
-	active := make(map[router.ModelGroup]string, 2)
-	for _, group := range []router.ModelGroup{router.GroupGemini, router.Group3P} {
-		var (
-			selected   string
-			earliestAt time.Time
-		)
-		for _, acct := range views {
-			if !acct.Enabled || acct.Suspended || acct.AuthError {
-				continue
-			}
-			until, cooling := acct.Cooldowns[group]
-			if !cooling || !until.After(now) {
-				selected = acct.Alias
-				break
-			}
-			if selected == "" || until.Before(earliestAt) {
-				selected = acct.Alias
-				earliestAt = until
-			}
-		}
-		if selected != "" {
-			active[group] = selected
+func mergeTokenAuthErrors(accounts []router.AccountStatus, tm *oauth.TokenManager) {
+	if tm == nil {
+		return
+	}
+	for i := range accounts {
+		if tm.HasAuthError(accounts[i].Alias) {
+			accounts[i].AuthError = true
 		}
 	}
-	if len(active) == 0 {
-		return nil
+}
+
+// partitionEligibleFirst stably moves accounts ineligible for group (including
+// TokenManager-only auth errors) after eligible accounts.
+func partitionEligibleFirst(accounts []router.AccountStatus, group router.ModelGroup, now time.Time) []router.AccountStatus {
+	eligible := make([]router.AccountStatus, 0, len(accounts))
+	ineligible := make([]router.AccountStatus, 0)
+	for _, acct := range accounts {
+		until, cooling := acct.Cooldowns[group]
+		if acct.Enabled && !acct.Suspended && !acct.AuthError && (!cooling || !until.After(now)) {
+			eligible = append(eligible, acct)
+		} else {
+			ineligible = append(ineligible, acct)
+		}
 	}
-	return active
+	return append(eligible, ineligible...)
+}
+
+// resolveActiveAccountForGroup selects the active account for group from a
+// group-ordered snapshot, falling back to the earliest expiring cooldown when
+// every enabled, non-suspended, non-auth-error account is cooling down.
+func resolveActiveAccountForGroup(accounts []router.AccountStatus, group router.ModelGroup, now time.Time) string {
+	var (
+		selected   string
+		earliestAt time.Time
+	)
+	for _, acct := range accounts {
+		if !acct.Enabled || acct.Suspended || acct.AuthError {
+			continue
+		}
+		until, cooling := acct.Cooldowns[group]
+		if !cooling || !until.After(now) {
+			return acct.Alias
+		}
+		if selected == "" || until.Before(earliestAt) {
+			selected = acct.Alias
+			earliestAt = until
+		}
+	}
+	return selected
 }
 
 func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm *oauth.TokenManager) {
@@ -228,9 +260,10 @@ func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm 
 		return
 	}
 
-	// 2. Push reloaded accounts to the router and clear stale auth errors.
+	// 2. Clear manual overrides, push reloaded accounts to the router, and clear stale auth errors.
 	accounts := st.Config().Accounts
 	if rt != nil {
+		rt.ClearManualOverride()
 		rt.UpdateAccounts(accounts)
 		for _, acct := range accounts {
 			rt.MarkAuthError(acct.Alias, false)

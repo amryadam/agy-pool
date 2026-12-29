@@ -387,3 +387,108 @@ func TestCacheDefensiveCloneAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCacheLookupGroupQuota(t *testing.T) {
+	var nilCache *quota.Cache
+	if got, ok := nilCache.LookupGroupQuota("a1", router.GroupGemini); ok || got != (router.GroupQuota{}) {
+		t.Fatalf("nil cache LookupGroupQuota = (%+v, %v), want (zero, false)", got, ok)
+	}
+
+	cache := quota.NewCache()
+	if got, ok := cache.LookupGroupQuota("missing", router.GroupGemini); ok || got != (router.GroupQuota{}) {
+		t.Fatalf("missing alias LookupGroupQuota = (%+v, %v), want (zero, false)", got, ok)
+	}
+
+	fetchedAt := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	geminiWeeklyReset := time.Date(2027, 1, 5, 8, 0, 0, 0, time.UTC)
+	gemini5hReset := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+
+	cache.Set("a1", quota.AccountQuota{
+		FetchedAt: fetchedAt,
+		Buckets: []quota.BucketSnapshot{
+			{
+				BucketID:          "gemini-weekly",
+				Window:            "weekly",
+				RemainingFraction: 0.75,
+				ResetTime:         &geminiWeeklyReset,
+			},
+			{
+				BucketID:          "gemini-5h",
+				Window:            "5h",
+				RemainingFraction: 0.40,
+				ResetTime:         &gemini5hReset,
+			},
+			{
+				BucketID:          "3p-weekly",
+				Window:            "weekly",
+				RemainingFraction: 0.90,
+				ResetTime:         nil,
+			},
+			{
+				BucketID:          "3p-5h",
+				Window:            "",
+				RemainingFraction: 0.60,
+				ResetTime:         nil,
+			},
+		},
+	})
+
+	geminiQuota, ok := cache.LookupGroupQuota("a1", router.GroupGemini)
+	if !ok {
+		t.Fatal("expected hit for a1/GroupGemini")
+	}
+	if !geminiQuota.FetchedAt.Equal(fetchedAt) {
+		t.Fatalf("FetchedAt = %v, want %v", geminiQuota.FetchedAt, fetchedAt)
+	}
+	if geminiQuota.Weekly == nil || geminiQuota.Weekly.RemainingFraction != 0.75 {
+		t.Fatalf("gemini Weekly = %+v, want RemainingFraction=0.75", geminiQuota.Weekly)
+	}
+	if geminiQuota.Weekly.ResetTime == nil || !geminiQuota.Weekly.ResetTime.Equal(geminiWeeklyReset) {
+		t.Fatalf("gemini Weekly.ResetTime = %v, want %v", geminiQuota.Weekly.ResetTime, geminiWeeklyReset)
+	}
+	if geminiQuota.FiveHour == nil || geminiQuota.FiveHour.RemainingFraction != 0.40 {
+		t.Fatalf("gemini FiveHour = %+v, want RemainingFraction=0.40", geminiQuota.FiveHour)
+	}
+	if geminiQuota.FiveHour.ResetTime == nil || !geminiQuota.FiveHour.ResetTime.Equal(gemini5hReset) {
+		t.Fatalf("gemini FiveHour.ResetTime = %v, want %v", geminiQuota.FiveHour.ResetTime, gemini5hReset)
+	}
+
+	// Mutating returned ResetTime pointers must not mutate cached data.
+	*geminiQuota.Weekly.ResetTime = geminiWeeklyReset.Add(24 * time.Hour)
+	*geminiQuota.FiveHour.ResetTime = gemini5hReset.Add(time.Hour)
+
+	geminiAgain, ok := cache.LookupGroupQuota("a1", router.GroupGemini)
+	if !ok {
+		t.Fatal("expected second hit for a1/GroupGemini")
+	}
+	if !geminiAgain.Weekly.ResetTime.Equal(geminiWeeklyReset) {
+		t.Fatalf("cached Weekly.ResetTime mutated to %v, want %v", geminiAgain.Weekly.ResetTime, geminiWeeklyReset)
+	}
+	if !geminiAgain.FiveHour.ResetTime.Equal(gemini5hReset) {
+		t.Fatalf("cached FiveHour.ResetTime mutated to %v, want %v", geminiAgain.FiveHour.ResetTime, gemini5hReset)
+	}
+
+	threePQuota, ok := cache.LookupGroupQuota("a1", router.Group3P)
+	if !ok {
+		t.Fatal("expected hit for a1/Group3P")
+	}
+	if !threePQuota.FetchedAt.Equal(fetchedAt) {
+		t.Fatalf("3p FetchedAt = %v, want %v", threePQuota.FetchedAt, fetchedAt)
+	}
+	if threePQuota.Weekly == nil || threePQuota.Weekly.RemainingFraction != 0.90 || threePQuota.Weekly.ResetTime != nil {
+		t.Fatalf("3p Weekly = %+v, want RemainingFraction=0.90 with nil ResetTime", threePQuota.Weekly)
+	}
+	if threePQuota.FiveHour == nil || threePQuota.FiveHour.RemainingFraction != 0.60 || threePQuota.FiveHour.ResetTime != nil {
+		t.Fatalf("3p FiveHour = %+v, want RemainingFraction=0.60 with nil ResetTime", threePQuota.FiveHour)
+	}
+
+	cache.Set("gemini-only", quota.AccountQuota{
+		FetchedAt: fetchedAt,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.50},
+		},
+	})
+	if got, ok := cache.LookupGroupQuota("gemini-only", router.Group3P); ok || got != (router.GroupQuota{}) {
+		t.Fatalf("absent group LookupGroupQuota = (%+v, %v), want (zero, false)", got, ok)
+	}
+}

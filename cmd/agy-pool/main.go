@@ -132,7 +132,7 @@ Commands:
   status                                 Show daemon health, accounts, cooldowns, and active pins
   accounts capture <alias>               Capture currently signed-in agy account from Keychain
   accounts list                          List configured accounts and token expiry
-  accounts order <a1> <a2> ...           Set fill-first account priority order
+  accounts order <a1> <a2> ...           Set tiebreaker account priority order (triggers reload)
   accounts enable <alias>                Enable an account for routing
   accounts disable <alias>               Disable an account from routing
   accounts remove <alias>                Remove an account and its stored tokens
@@ -153,6 +153,7 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	qCache := quota.NewCache()
 
 	rt := router.New(cfg.Accounts, nil)
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
 	tm := oauth.NewManager(st, deps.tokenEndpoint, deps.httpClient)
 	tm.SetEvents(evLog)
 	qc := quota.NewClient(proxy.DefaultCloudCodeUpstream, deps.httpClient)

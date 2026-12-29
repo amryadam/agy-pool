@@ -1,8 +1,10 @@
-// Package router implements fill-first account routing, per-group cooldowns,
-// 24h TTL conversation pinning, and failover UUIDv4 ID remapping.
+// Package router implements weekly-first smart account ranking (with configured
+// fill-first fallback), per-group cooldowns, 24h TTL conversation pinning, and
+// failover UUIDv4 ID remapping.
 package router
 
 import (
+	"cmp"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -34,8 +36,31 @@ const (
 	// Group3P covers third-party models such as Claude and GPT.
 	Group3P ModelGroup = "3p"
 
-	pinTTL = 24 * time.Hour
+	pinTTL                  = 24 * time.Hour
+	quotaExhaustedThreshold = 0.01
+	weeklyWindow            = 7 * 24 * time.Hour
+	fiveHourWindow          = 5 * time.Hour
+	untouchedWindowMargin   = 5 * time.Minute
 )
+
+// BucketQuota describes one quota window (weekly or 5h) for a model group.
+type BucketQuota struct {
+	RemainingFraction float64    // remaining fraction in [0, 1]
+	ResetTime         *time.Time // nil when omitted by upstream
+}
+
+// GroupQuota holds the cached weekly and 5h buckets for one (alias, group).
+type GroupQuota struct {
+	FetchedAt time.Time    // timestamp when the summary was fetched
+	Weekly    *BucketQuota // nil if absent from summary
+	FiveHour  *BucketQuota // nil if absent from summary
+}
+
+// QuotaLookup returns the latest cached GroupQuota for (alias, group).
+//
+// Locking: Router invokes QuotaLookup while holding its internal mutex.
+// Implementations must be fast, read-only, and never call back into Router.
+type QuotaLookup func(alias string, group ModelGroup) (GroupQuota, bool)
 
 // RemappedIDs holds freshly generated RFC 4122 UUIDv4 identifiers assigned to a
 // conversation after failover so no conversation ID is shared across accounts.
@@ -68,26 +93,33 @@ type pinEntry struct {
 	lastUsed time.Time
 }
 
-// Router manages fill-first account selection, conversation stickiness,
-// per-(account, group) cooldowns, suspension/auth-error quarantine, and
-// failover ID remapping.
+// Router manages weekly-first smart account selection, conversation
+// stickiness, per-(account, group) cooldowns, suspension/auth-error
+// quarantine, and failover ID remapping.
 //
 //     Select(cascadeID, group)
 //       -> prune expired 24h pins
 //       -> pinned & eligible -> touch lastUsed -> return pin
-//       -> otherwise pick first eligible account in priority order
-//            |-- pinned on another account -> new UUIDv4 remap
-//            +-- fresh conversation -> nil remap (untouched raw IDs)
+//       -> otherwise rank eligible accounts:
+//            1. manual override (set by SwitchAll until cleared)
+//            2. non-exhausted (buckets > 0.01 or reset nil/past)
+//            3. ticking weekly reset soonest
+//            4. ticking 5h reset soonest
+//            5. configured account order
+//       -> pinned on another account -> new UUIDv4 remap
+//       -> fresh conversation -> nil remap (untouched raw IDs)
 //
 // Locking: mu guards all mutable routing state; callers receive value copies.
 type Router struct {
-	mu        sync.Mutex
-	accounts  []store.AccountConfig
-	pins      map[string]*pinEntry
-	cooldowns map[string]map[ModelGroup]time.Time
-	suspended map[string]bool
-	authErr   map[string]bool
-	now       func() time.Time
+	mu              sync.Mutex
+	accounts        []store.AccountConfig
+	pins            map[string]*pinEntry
+	cooldowns       map[string]map[ModelGroup]time.Time
+	suspended       map[string]bool
+	authErr         map[string]bool
+	quotaLookup     QuotaLookup
+	manualOverrides map[ModelGroup]string
+	now             func() time.Time
 }
 
 // New constructs a Router with the given priority-ordered accounts and clock.
@@ -97,12 +129,13 @@ func New(accounts []store.AccountConfig, now func() time.Time) *Router {
 		now = time.Now
 	}
 	return &Router{
-		accounts:  slices.Clone(accounts),
-		pins:      make(map[string]*pinEntry),
-		cooldowns: make(map[string]map[ModelGroup]time.Time),
-		suspended: make(map[string]bool),
-		authErr:   make(map[string]bool),
-		now:       now,
+		accounts:        slices.Clone(accounts),
+		pins:            make(map[string]*pinEntry),
+		cooldowns:       make(map[string]map[ModelGroup]time.Time),
+		suspended:       make(map[string]bool),
+		authErr:         make(map[string]bool),
+		manualOverrides: make(map[ModelGroup]string),
+		now:             now,
 	}
 }
 
@@ -117,16 +150,48 @@ func ClassifyModel(model string) ModelGroup {
 	return GroupGemini
 }
 
-// UpdateAccounts replaces the configured priority-ordered account list.
+// SetQuotaLookup attaches an optional quota reader used to rank eligible
+// accounts per model group. Passing nil falls back to configured order.
+func (r *Router) SetQuotaLookup(fn QuotaLookup) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.quotaLookup = fn
+}
+
+// ClearManualOverride removes all active per-group manual switch overrides so
+// new selections follow smart ranking immediately.
+func (r *Router) ClearManualOverride() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	clear(r.manualOverrides)
+}
+
+// UpdateAccounts replaces the configured priority-ordered account list and
+// clears any manual override whose alias is missing or disabled.
 func (r *Router) UpdateAccounts(accounts []store.AccountConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.accounts = slices.Clone(accounts)
+	if len(r.manualOverrides) == 0 {
+		return
+	}
+	enabled := make(map[string]bool, len(r.accounts))
+	for _, acct := range r.accounts {
+		if acct.Enabled {
+			enabled[acct.Alias] = true
+		}
+	}
+	for grp, alias := range r.manualOverrides {
+		if !enabled[alias] {
+			delete(r.manualOverrides, grp)
+		}
+	}
 }
 
-// SwitchAll promotes alias to priority index 0, clears any active cooldowns on
-// alias, and re-pins every active conversation currently pinned on another
-// account onto alias with a fresh UUIDv4 tuple.
+// SwitchAll promotes alias to priority index 0, records it as the manual
+// override until cleared, clears any active cooldowns on alias, and re-pins
+// every active conversation currently pinned on another account onto alias
+// with a fresh UUIDv4 tuple.
 //
 // Rejects unknown aliases with ErrAccountNotFound and ineligible targets with
 // ErrAccountDisabled, ErrAccountSuspended, or ErrAccountAuthError without
@@ -159,15 +224,21 @@ func (r *Router) SwitchAll(alias string) (prevPrimary string, pinsMoved int, err
 		return "", 0, fmt.Errorf("%w: %q", ErrAccountAuthError, alias)
 	}
 
-	// 2. Promote alias to priority index 0, preserving relative order of others.
-	prevPrimary = r.accounts[0].Alias
+	// 2. Capture effective primary before mutating state, then promote alias to index 0.
+	if active, ok := r.pickFirstEligibleLocked(GroupGemini, now, ""); ok {
+		prevPrimary = active
+	} else {
+		prevPrimary = r.accounts[0].Alias
+	}
 	if targetIdx > 0 {
 		target := r.accounts[targetIdx]
 		copy(r.accounts[1:targetIdx+1], r.accounts[0:targetIdx])
 		r.accounts[0] = target
 	}
 
-	// 3. Clear active cooldowns on alias and re-pin conversations from other accounts.
+	// 3. Record per-group manual overrides, clear cooldowns on alias, and re-pin other conversations.
+	r.manualOverrides[GroupGemini] = alias
+	r.manualOverrides[Group3P] = alias
 	delete(r.cooldowns, alias)
 	for _, pin := range r.pins {
 		if pin.alias == alias {
@@ -183,7 +254,7 @@ func (r *Router) SwitchAll(alias string) (prevPrimary string, pinsMoved int, err
 }
 
 // Select chooses an eligible account for the given conversation and model group.
-// Empty cascadeIDs route fill-first without creating a pin entry.
+// Empty cascadeIDs route to the highest-ranked eligible account without creating a pin entry.
 func (r *Router) Select(cascadeID string, group ModelGroup) (RouteDecision, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -308,6 +379,7 @@ func (r *Router) MarkSuspended(alias string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.suspended[alias] = true
+	r.clearManualOverrideForAliasLocked(alias)
 }
 
 // ClearSuspended removes the suspension quarantine from an account.
@@ -324,13 +396,14 @@ func (r *Router) MarkAuthError(alias string, hasErr bool) {
 	defer r.mu.Unlock()
 	if hasErr {
 		r.authErr[alias] = true
+		r.clearManualOverrideForAliasLocked(alias)
 		return
 	}
 	delete(r.authErr, alias)
 }
 
 // Failover marks (failedAlias, group) in cooldown until until, selects the next
-// eligible fill-first account (excluding failedAlias), and for non-empty
+// highest-ranked eligible account (excluding failedAlias), and for non-empty
 // cascadeIDs generates a fresh UUIDv4 tuple bound to the new account.
 // If cascadeID has already been moved to a different eligible account by a
 // concurrent failover, that existing pin and Remap are reused.
@@ -381,42 +454,73 @@ func (r *Router) Snapshot() ([]AccountStatus, int) {
 
 	now := r.now()
 	r.evictExpiredPinsLocked(now)
+	pinCounts := r.pinCountsLocked()
 
+	statuses := make([]AccountStatus, 0, len(r.accounts))
+	for _, acct := range r.accounts {
+		statuses = append(statuses, r.accountStatusLocked(acct, pinCounts, now))
+	}
+	return statuses, len(r.pins)
+}
+
+// SnapshotForGroup returns eligible accounts in smart-ranked order for group,
+// followed by ineligible accounts in configured order, along with the count of
+// active (non-expired) conversation pins.
+func (r *Router) SnapshotForGroup(group ModelGroup) ([]AccountStatus, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	r.evictExpiredPinsLocked(now)
+	pinCounts := r.pinCountsLocked()
+
+	eligible := r.rankEligibleAccountsLocked(group, now, "")
+	statuses := make([]AccountStatus, 0, len(r.accounts))
+	for _, acct := range eligible {
+		statuses = append(statuses, r.accountStatusLocked(acct, pinCounts, now))
+	}
+	for _, acct := range r.accounts {
+		if !r.isEligibleAccountLocked(acct, group, now) {
+			statuses = append(statuses, r.accountStatusLocked(acct, pinCounts, now))
+		}
+	}
+	return statuses, len(r.pins)
+}
+
+func (r *Router) pinCountsLocked() map[string]int {
 	pinCounts := make(map[string]int, len(r.accounts))
 	for _, pin := range r.pins {
 		pinCounts[pin.alias]++
 	}
+	return pinCounts
+}
 
-	statuses := make([]AccountStatus, 0, len(r.accounts))
-	for _, acct := range r.accounts {
-		var activeCooldowns map[ModelGroup]time.Time
-		if cds, ok := r.cooldowns[acct.Alias]; ok {
-			for grp, until := range cds {
-				if until.After(now) {
-					if activeCooldowns == nil {
-						activeCooldowns = make(map[ModelGroup]time.Time)
-					}
-					activeCooldowns[grp] = until
-				} else {
-					delete(cds, grp)
+func (r *Router) accountStatusLocked(acct store.AccountConfig, pinCounts map[string]int, now time.Time) AccountStatus {
+	var activeCooldowns map[ModelGroup]time.Time
+	if cds, ok := r.cooldowns[acct.Alias]; ok {
+		for grp, until := range cds {
+			if until.After(now) {
+				if activeCooldowns == nil {
+					activeCooldowns = make(map[ModelGroup]time.Time)
 				}
-			}
-			if len(cds) == 0 {
-				delete(r.cooldowns, acct.Alias)
+				activeCooldowns[grp] = until
+			} else {
+				delete(cds, grp)
 			}
 		}
-
-		statuses = append(statuses, AccountStatus{
-			Alias:     acct.Alias,
-			Email:     acct.Email,
-			Enabled:   acct.Enabled,
-			Suspended: r.suspended[acct.Alias],
-			AuthError: r.authErr[acct.Alias],
-			Pins:      pinCounts[acct.Alias],
-			Cooldowns: activeCooldowns,
-		})
+		if len(cds) == 0 {
+			delete(r.cooldowns, acct.Alias)
+		}
 	}
-	return statuses, len(r.pins)
+	return AccountStatus{
+		Alias:     acct.Alias,
+		Email:     acct.Email,
+		Enabled:   acct.Enabled,
+		Suspended: r.suspended[acct.Alias],
+		AuthError: r.authErr[acct.Alias],
+		Pins:      pinCounts[acct.Alias],
+		Cooldowns: activeCooldowns,
+	}
 }
 
 func (r *Router) setCooldownLocked(alias string, group ModelGroup, until time.Time, now time.Time) {
@@ -435,6 +539,17 @@ func (r *Router) setCooldownLocked(alias string, group ModelGroup, until time.Ti
 		r.cooldowns[alias] = cds
 	}
 	cds[group] = until
+	if r.manualOverrides[group] == alias {
+		delete(r.manualOverrides, group)
+	}
+}
+
+func (r *Router) clearManualOverrideForAliasLocked(alias string) {
+	for grp, ov := range r.manualOverrides {
+		if ov == alias {
+			delete(r.manualOverrides, grp)
+		}
+	}
 }
 
 func (r *Router) isCoolingDownLocked(alias string, group ModelGroup, now time.Time) bool {
@@ -481,16 +596,106 @@ func (r *Router) isEligibleAliasLocked(alias string, group ModelGroup, now time.
 	return false
 }
 
-func (r *Router) pickFirstEligibleLocked(group ModelGroup, now time.Time, excludeAlias string) (string, bool) {
-	for _, acct := range r.accounts {
+type rankedAccount struct {
+	acct           store.AccountConfig
+	index          int
+	manualOverride bool
+	exhausted      bool
+	weeklyTicking  bool
+	weeklyReset    time.Time
+	fiveHrTicking  bool
+	fiveHrReset    time.Time
+}
+
+func (r *Router) rankEligibleAccountsLocked(group ModelGroup, now time.Time, excludeAlias string) []store.AccountConfig {
+	candidates := make([]rankedAccount, 0, len(r.accounts))
+	for i, acct := range r.accounts {
 		if excludeAlias != "" && acct.Alias == excludeAlias {
 			continue
 		}
-		if r.isEligibleAccountLocked(acct, group, now) {
-			return acct.Alias, true
+		if !r.isEligibleAccountLocked(acct, group, now) {
+			continue
 		}
+		cand := rankedAccount{
+			acct:           acct,
+			index:          i,
+			manualOverride: r.manualOverrides[group] != "" && acct.Alias == r.manualOverrides[group],
+		}
+		if r.quotaLookup != nil {
+			if q, ok := r.quotaLookup(acct.Alias, group); ok {
+				cand.exhausted = isBucketExhausted(q.Weekly, now) || isBucketExhausted(q.FiveHour, now)
+				cand.weeklyReset, cand.weeklyTicking = bucketTickingReset(q.Weekly, q.FetchedAt, weeklyWindow, now)
+				cand.fiveHrReset, cand.fiveHrTicking = bucketTickingReset(q.FiveHour, q.FetchedAt, fiveHourWindow, now)
+			}
+		}
+		candidates = append(candidates, cand)
 	}
-	return "", false
+
+	slices.SortFunc(candidates, compareRankedAccounts)
+	out := make([]store.AccountConfig, len(candidates))
+	for i, cand := range candidates {
+		out[i] = cand.acct
+	}
+	return out
+}
+
+func (r *Router) pickFirstEligibleLocked(group ModelGroup, now time.Time, excludeAlias string) (string, bool) {
+	ranked := r.rankEligibleAccountsLocked(group, now, excludeAlias)
+	if len(ranked) == 0 {
+		return "", false
+	}
+	return ranked[0].Alias, true
+}
+
+func isBucketExhausted(b *BucketQuota, now time.Time) bool {
+	return b != nil && b.ResetTime != nil && b.ResetTime.After(now) && b.RemainingFraction <= quotaExhaustedThreshold
+}
+
+// bucketTickingReset returns the reset instant when b has an active window
+// showing consumption or elapsed time beyond the untouched margin.
+func bucketTickingReset(b *BucketQuota, fetchedAt time.Time, fullWindow time.Duration, now time.Time) (time.Time, bool) {
+	if b == nil || b.ResetTime == nil || !b.ResetTime.After(now) {
+		return time.Time{}, false
+	}
+	if b.RemainingFraction < 1.0 || b.ResetTime.Before(fetchedAt.Add(fullWindow-untouchedWindowMargin)) {
+		return *b.ResetTime, true
+	}
+	return time.Time{}, false
+}
+
+func compareRankedAccounts(a, b rankedAccount) int {
+	if a.manualOverride != b.manualOverride {
+		if a.manualOverride {
+			return -1
+		}
+		return 1
+	}
+	if a.exhausted != b.exhausted {
+		if !a.exhausted {
+			return -1
+		}
+		return 1
+	}
+	if c := compareTicking(a.weeklyTicking, a.weeklyReset, b.weeklyTicking, b.weeklyReset); c != 0 {
+		return c
+	}
+	if c := compareTicking(a.fiveHrTicking, a.fiveHrReset, b.fiveHrTicking, b.fiveHrReset); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.index, b.index)
+}
+
+func compareTicking(aTicking bool, aReset time.Time, bTicking bool, bReset time.Time) int {
+	if aTicking != bTicking {
+		if aTicking {
+			return -1
+		}
+		return 1
+	}
+	if !aTicking {
+		return 0
+	}
+	return aReset.Compare(bReset)
 }
 
 func (r *Router) evictExpiredPinsLocked(now time.Time) {
