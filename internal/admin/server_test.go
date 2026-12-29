@@ -606,3 +606,193 @@ func TestAdminToggleAndUnsuspend(t *testing.T) {
 		t.Errorf("unsuspend unknown = %d, want 400", badUnsusp.Code)
 	}
 }
+
+func TestAdminStatusUsesSmartOrderingPerGroup(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "acct1@example.com", Enabled: true},
+		{Alias: "acct2", Email: "acct2@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	geminiUntouched := now.Add(7 * 24 * time.Hour)
+	thirdPartyTicking := now.Add(6 * time.Hour)
+	geminiTicking := now.Add(24 * time.Hour)
+	thirdPartyUntouched := now.Add(7 * 24 * time.Hour)
+
+	qCache := quota.NewCache()
+	qCache.Set("acct1", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 1.0, ResetTime: &geminiUntouched},
+			{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: 0.7, ResetTime: &thirdPartyTicking},
+		},
+	})
+	qCache.Set("acct2", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.6, ResetTime: &geminiTicking},
+			{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: 1.0, ResetTime: &thirdPartyUntouched},
+		},
+	})
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Cache:  qCache,
+		Now:    func() time.Time { return now },
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /status = %d, want 200", rec.Code)
+	}
+
+	var got admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal /status: %v", err)
+	}
+	if got.Active[router.GroupGemini] != "acct2" {
+		t.Errorf("Active[gemini] = %q, want %q", got.Active[router.GroupGemini], "acct2")
+	}
+	if got.Active[router.Group3P] != "acct1" {
+		t.Errorf("Active[3p] = %q, want %q", got.Active[router.Group3P], "acct1")
+	}
+	if len(got.Accounts) != 2 || got.Accounts[0].Alias != "acct2" || got.Accounts[1].Alias != "acct1" {
+		t.Errorf("Accounts order = %+v, want [acct2 acct1]", got.Accounts)
+	}
+}
+
+func TestAdminReloadClearsManualSwitchOverride(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "acct1@example.com", Enabled: true},
+		{Alias: "acct2", Email: "acct2@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	geminiUntouched := now.Add(7 * 24 * time.Hour)
+	geminiTicking := now.Add(24 * time.Hour)
+
+	qCache := quota.NewCache()
+	qCache.Set("acct1", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 1.0, ResetTime: &geminiUntouched},
+		},
+	})
+	qCache.Set("acct2", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.6, ResetTime: &geminiTicking},
+		},
+	})
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Cache:  qCache,
+		Now:    func() time.Time { return now },
+	})
+
+	switchRec := httptest.NewRecorder()
+	switchReq := httptest.NewRequest(http.MethodPost, "/accounts/switch", strings.NewReader(`{"alias":"acct1"}`))
+	switchReq.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(switchRec, switchReq)
+	if switchRec.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/switch = %d, want 200 (body: %s)", switchRec.Code, switchRec.Body.String())
+	}
+
+	statusRec := httptest.NewRecorder()
+	h.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var afterSwitch admin.StatusResponse
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &afterSwitch); err != nil {
+		t.Fatalf("unmarshal /status after switch: %v", err)
+	}
+	if afterSwitch.Active[router.GroupGemini] != "acct1" {
+		t.Fatalf("Active[gemini] after manual switch = %q, want %q", afterSwitch.Active[router.GroupGemini], "acct1")
+	}
+
+	reloadRec := httptest.NewRecorder()
+	h.ServeHTTP(reloadRec, httptest.NewRequest(http.MethodPost, "/reload", nil))
+	if reloadRec.Code != http.StatusOK {
+		t.Fatalf("POST /reload = %d, want 200 (body: %s)", reloadRec.Code, reloadRec.Body.String())
+	}
+
+	statusRec2 := httptest.NewRecorder()
+	h.ServeHTTP(statusRec2, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var afterReload admin.StatusResponse
+	if err := json.Unmarshal(statusRec2.Body.Bytes(), &afterReload); err != nil {
+		t.Fatalf("unmarshal /status after reload: %v", err)
+	}
+	if afterReload.Active[router.GroupGemini] != "acct2" {
+		t.Errorf("Active[gemini] after reload = %q, want %q", afterReload.Active[router.GroupGemini], "acct2")
+	}
+}
+
+func TestAdminStatusActiveSkipsTokenAuthErrorPerGroup(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "acct1@example.com", Enabled: true},
+		{Alias: "acct2", Email: "acct2@example.com", Enabled: true},
+	}
+	_, st, rt, tm := newTestEnv(t, accounts)
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	geminiUntouched := now.Add(7 * 24 * time.Hour)
+	thirdPartyTicking := now.Add(6 * time.Hour)
+	geminiTicking := now.Add(24 * time.Hour)
+	thirdPartyUntouched := now.Add(7 * 24 * time.Hour)
+
+	qCache := quota.NewCache()
+	qCache.Set("acct1", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 1.0, ResetTime: &geminiUntouched},
+			{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: 0.7, ResetTime: &thirdPartyTicking},
+		},
+	})
+	qCache.Set("acct2", quota.AccountQuota{
+		FetchedAt: now,
+		Buckets: []quota.BucketSnapshot{
+			{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.6, ResetTime: &geminiTicking},
+			{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: 1.0, ResetTime: &thirdPartyUntouched},
+		},
+	})
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
+
+	// Mark acct1 with a TokenManager-only auth error; it would otherwise win Group3P.
+	triggerTokenAuthError(t, st, tm, "acct1")
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store:  st,
+		Router: rt,
+		Tokens: tm,
+		Cache:  qCache,
+		Now:    func() time.Time { return now },
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /status = %d, want 200", rec.Code)
+	}
+
+	var got admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal /status: %v", err)
+	}
+	if got.Active[router.GroupGemini] != "acct2" {
+		t.Errorf("Active[gemini] = %q, want %q", got.Active[router.GroupGemini], "acct2")
+	}
+	if got.Active[router.Group3P] != "acct2" {
+		t.Errorf("Active[3p] = %q, want %q (acct1 has auth error)", got.Active[router.Group3P], "acct2")
+	}
+	if !got.Accounts[1].AuthError {
+		t.Errorf("expected acct1 AuthError=true in status response: %+v", got.Accounts)
+	}
+}

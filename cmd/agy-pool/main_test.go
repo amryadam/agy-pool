@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -561,5 +562,156 @@ func TestParseAgyVersionAndColdStartUserAgent(t *testing.T) {
 	wantUA := "antigravity/cli/2.4.6 (" + runtime.GOOS + "; " + runtime.GOARCH + "; auth_method=consumer)"
 	if gotUA != wantUA {
 		t.Errorf("detectAgyUserAgent = %q, want %q", gotUA, wantUA)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestCLIServeWiresQuotaCacheIntoRouter(t *testing.T) {
+	t.Parallel()
+
+	freeAddr := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen :0: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+
+	cloudAddr := freeAddr()
+	aiAddr := freeAddr()
+	adminAddr := freeAddr()
+
+	cfgDir := t.TempDir()
+	st, err := store.New(cfgDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	cfg := st.Config()
+	cfg.AgyBinary = ""
+	cfg.Listen.CloudCode = cloudAddr
+	cfg.Listen.AICode = aiAddr
+	cfg.Listen.Admin = adminAddr
+	cfg.Accounts = []store.AccountConfig{
+		{Alias: "acct1", Email: "acct1@example.com", Enabled: true},
+		{Alias: "acct2", Email: "acct2@example.com", Enabled: true},
+	}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	for _, alias := range []string{"acct1", "acct2"} {
+		if err := st.SaveToken(alias, store.Token{
+			AccessToken:  "tok-" + alias,
+			TokenType:    "Bearer",
+			RefreshToken: "ref-" + alias,
+			Expiry:       time.Now().UTC().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveToken(%s): %v", alias, err)
+		}
+	}
+
+	now := time.Now().UTC()
+	untouched := now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	geminiTicking := now.Add(24 * time.Hour).Format(time.RFC3339)
+	thirdPartyTicking := now.Add(6 * time.Hour).Format(time.RFC3339)
+
+	quotaHTTP := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/v1internal:retrieveUserQuotaSummary" {
+				return nil, http.ErrNotSupported
+			}
+			var body string
+			switch req.Header.Get("Authorization") {
+			case "Bearer tok-acct1":
+				body = `{"groups":[{"buckets":[` +
+					`{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1.0,"resetTime":"` + untouched + `"},` +
+					`{"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.7,"resetTime":"` + thirdPartyTicking + `"}` +
+					`]}]}`
+			case "Bearer tok-acct2":
+				body = `{"groups":[{"buckets":[` +
+					`{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.6,"resetTime":"` + geminiTicking + `"},` +
+					`{"bucketId":"3p-weekly","window":"weekly","remainingFraction":1.0,"resetTime":"` + untouched + `"}` +
+					`]}]}`
+			default:
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Request:    req,
+				}, nil
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"serve"}, cliDeps{
+			stdout:     &stdout,
+			stderr:     &stderr,
+			configDir:  cfgDir,
+			homeDir:    t.TempDir(),
+			httpClient: quotaHTTP,
+		})
+	}()
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(3 * time.Second)
+	var status admin.StatusResponse
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + adminAddr + "/status")
+		if err == nil {
+			decErr := json.NewDecoder(resp.Body).Decode(&status)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && decErr == nil &&
+				len(status.Accounts) == 2 && status.Accounts[0].Quota != nil && status.Accounts[1].Quota != nil {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		t.Fatalf("daemon did not populate quota cache on %s (last status=%+v, serve err=%v)", adminAddr, status, <-done)
+	}
+
+	if status.Active[router.GroupGemini] != "acct2" {
+		t.Errorf("Active[gemini] = %q, want %q", status.Active[router.GroupGemini], "acct2")
+	}
+	if status.Active[router.Group3P] != "acct1" {
+		t.Errorf("Active[3p] = %q, want %q", status.Active[router.Group3P], "acct1")
+	}
+	if status.Accounts[0].Alias != "acct2" {
+		t.Errorf("Accounts[0].Alias = %q, want %q", status.Accounts[0].Alias, "acct2")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not shut down within 5s")
 	}
 }

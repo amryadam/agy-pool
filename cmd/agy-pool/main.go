@@ -153,6 +153,7 @@ func runServe(ctx context.Context, deps cliDeps) error {
 	qCache := quota.NewCache()
 
 	rt := router.New(cfg.Accounts, nil)
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
 	tm := oauth.NewManager(st, deps.tokenEndpoint, deps.httpClient)
 	tm.SetEvents(evLog)
 	qc := quota.NewClient(proxy.DefaultCloudCodeUpstream, deps.httpClient)
