@@ -146,6 +146,7 @@ func buildStatus(opts Options) StatusResponse {
 	if opts.Router != nil {
 		rawAccounts, activePins = opts.Router.SnapshotForGroup(router.GroupGemini)
 		mergeTokenAuthErrors(rawAccounts, opts.Tokens)
+		rawAccounts = partitionEligibleFirst(rawAccounts, router.GroupGemini, now)
 
 		active = make(map[router.ModelGroup]string, 2)
 		if alias := resolveActiveAccountForGroup(rawAccounts, router.GroupGemini, now); alias != "" {
@@ -201,6 +202,22 @@ func mergeTokenAuthErrors(accounts []router.AccountStatus, tm *oauth.TokenManage
 	}
 }
 
+// partitionEligibleFirst stably moves accounts ineligible for group (including
+// TokenManager-only auth errors) after eligible accounts.
+func partitionEligibleFirst(accounts []router.AccountStatus, group router.ModelGroup, now time.Time) []router.AccountStatus {
+	eligible := make([]router.AccountStatus, 0, len(accounts))
+	ineligible := make([]router.AccountStatus, 0)
+	for _, acct := range accounts {
+		until, cooling := acct.Cooldowns[group]
+		if acct.Enabled && !acct.Suspended && !acct.AuthError && (!cooling || !until.After(now)) {
+			eligible = append(eligible, acct)
+		} else {
+			ineligible = append(ineligible, acct)
+		}
+	}
+	return append(eligible, ineligible...)
+}
+
 // resolveActiveAccountForGroup selects the active account for group from a
 // group-ordered snapshot, falling back to the earliest expiring cooldown when
 // every enabled, non-suspended, non-auth-error account is cooling down.
@@ -243,11 +260,11 @@ func handleReload(w http.ResponseWriter, st *store.Store, rt *router.Router, tm 
 		return
 	}
 
-	// 2. Push reloaded accounts to the router, clear manual override, and clear stale auth errors.
+	// 2. Clear manual overrides, push reloaded accounts to the router, and clear stale auth errors.
 	accounts := st.Config().Accounts
 	if rt != nil {
-		rt.UpdateAccounts(accounts)
 		rt.ClearManualOverride()
+		rt.UpdateAccounts(accounts)
 		for _, acct := range accounts {
 			rt.MarkAuthError(acct.Alias, false)
 		}

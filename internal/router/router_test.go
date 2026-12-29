@@ -461,8 +461,9 @@ func TestSwitchAllPromotesClearsCooldownAndRemapsAllPins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SwitchAll(acct2): %v", err)
 	}
-	if prevPrimary != "acct1" {
-		t.Errorf("prevPrimary = %q, want acct1", prevPrimary)
+	// acct1 and acct2 were both cooling down for GroupGemini, so acct3 was the effective primary.
+	if prevPrimary != "acct3" {
+		t.Errorf("prevPrimary = %q, want acct3", prevPrimary)
 	}
 	if pinsMoved != 2 {
 		t.Errorf("pinsMoved = %d, want 2", pinsMoved)
@@ -543,6 +544,14 @@ func TestSwitchAllRejectsDisabledSuspendedAndAuthError(t *testing.T) {
 func TestConcurrentAccess(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
 	r := New(sampleAccounts(), clk.Now)
+	now := clk.Now()
+	lookup := func(alias string, group ModelGroup) (GroupQuota, bool) {
+		return GroupQuota{
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 0.7, ResetTime: timePtr(now.Add(24 * time.Hour))},
+		}, true
+	}
+	r.SetQuotaLookup(lookup)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
@@ -556,6 +565,13 @@ func TestConcurrentAccess(t *testing.T) {
 				r.MarkCooldown("acct2", GroupGemini, clk.Now().Add(time.Second))
 				r.MarkAuthError("acct2", j%2 == 0)
 				r.Snapshot()
+				r.SnapshotForGroup(GroupGemini)
+				r.SnapshotForGroup(Group3P)
+				if j%10 == 0 {
+					_, _, _ = r.SwitchAll("acct1")
+					r.ClearManualOverride()
+					r.SetQuotaLookup(lookup)
+				}
 			}
 		}(i)
 	}
@@ -969,5 +985,109 @@ func TestSmartOrderingPreservesPinsAndManualOverrideLifecycle(t *testing.T) {
 				t.Fatalf("after %s Select = (%+v, %v), want acct2", tc.name, dec, ok)
 			}
 		})
+	}
+}
+
+func TestSmartOrderingSwitchAllPrevPrimaryAndPerGroupCooldown(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	now := clk.Now()
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+	}
+	quotas := map[string]GroupQuota{
+		"acct1": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+		},
+		"acct2": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 0.6, ResetTime: timePtr(now.Add(12 * time.Hour))},
+		},
+	}
+
+	r := New(accounts, clk.Now)
+	r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+		q, ok := quotas[alias]
+		return q, ok
+	})
+
+	// Before switch, smart ranking makes acct2 the active primary even though acct1 is index 0.
+	prev, _, err := r.SwitchAll("acct1")
+	if err != nil {
+		t.Fatalf("SwitchAll(acct1): %v", err)
+	}
+	if prev != "acct2" {
+		t.Fatalf("SwitchAll prevPrimary = %q, want %q", prev, "acct2")
+	}
+
+	// A 3p cooldown clears only the 3p manual override; gemini keeps acct1.
+	r.MarkCooldown("acct1", Group3P, clk.Now().Add(10*time.Minute))
+	if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct1" {
+		t.Fatalf("Select(GroupGemini) after 3p cooldown = (%+v, %v), want acct1", dec, ok)
+	}
+	if dec, ok := r.Select("", Group3P); !ok || dec.Alias != "acct2" {
+		t.Fatalf("Select(Group3P) during 3p cooldown = (%+v, %v), want acct2", dec, ok)
+	}
+
+	// Even after the 3p cooldown expires, 3p stays on smart ordering while gemini keeps its override.
+	clk.Advance(15 * time.Minute)
+	if dec, ok := r.Select("", Group3P); !ok || dec.Alias != "acct2" {
+		t.Fatalf("Select(Group3P) after 3p cooldown expiry = (%+v, %v), want acct2", dec, ok)
+	}
+	if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct1" {
+		t.Fatalf("Select(GroupGemini) after 3p cooldown expiry = (%+v, %v), want acct1", dec, ok)
+	}
+}
+
+func TestSmartOrderingFailoverAndIneligiblePin(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	now := clk.Now()
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+		{Alias: "acct3", Email: "three@example.com", Enabled: true},
+	}
+	quotas := map[string]GroupQuota{
+		"acct1": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 0.4, ResetTime: timePtr(now.Add(6 * time.Hour))},
+		},
+		"acct2": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+		},
+		"acct3": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 0.8, ResetTime: timePtr(now.Add(24 * time.Hour))},
+		},
+	}
+
+	r := New(accounts, clk.Now)
+	r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+		q, ok := quotas[alias]
+		return q, ok
+	})
+
+	// Initial selection picks acct1 (soonest weekly reset).
+	dec1, ok := r.Select("conv-fo", GroupGemini)
+	if !ok || dec1.Alias != "acct1" || dec1.Remap != nil {
+		t.Fatalf("initial Select(conv-fo) = (%+v, %v), want acct1/nil", dec1, ok)
+	}
+	dec2, ok := r.Select("conv-pin", GroupGemini)
+	if !ok || dec2.Alias != "acct1" || dec2.Remap != nil {
+		t.Fatalf("initial Select(conv-pin) = (%+v, %v), want acct1/nil", dec2, ok)
+	}
+
+	// Failover from acct1 skips untouched acct2 (index 1) and picks ticking acct3 (index 2).
+	fo, ok := r.Failover("conv-fo", "acct1", GroupGemini, clk.Now().Add(30*time.Minute))
+	if !ok || fo.Alias != "acct3" || fo.Remap == nil {
+		t.Fatalf("Failover(conv-fo) = (%+v, %v), want acct3 with remap", fo, ok)
+	}
+
+	// Existing pin on now-ineligible acct1 also moves to ticking acct3 (not acct2) with a fresh remap.
+	moved, ok := r.Select("conv-pin", GroupGemini)
+	if !ok || moved.Alias != "acct3" || moved.Remap == nil {
+		t.Fatalf("Select(conv-pin) after acct1 cooldown = (%+v, %v), want acct3 with remap", moved, ok)
 	}
 }

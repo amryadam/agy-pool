@@ -57,6 +57,9 @@ type GroupQuota struct {
 }
 
 // QuotaLookup returns the latest cached GroupQuota for (alias, group).
+//
+// Locking: Router invokes QuotaLookup while holding its internal mutex.
+// Implementations must be fast, read-only, and never call back into Router.
 type QuotaLookup func(alias string, group ModelGroup) (GroupQuota, bool)
 
 // RemappedIDs holds freshly generated RFC 4122 UUIDv4 identifiers assigned to a
@@ -108,15 +111,15 @@ type pinEntry struct {
 //
 // Locking: mu guards all mutable routing state; callers receive value copies.
 type Router struct {
-	mu             sync.Mutex
-	accounts       []store.AccountConfig
-	pins           map[string]*pinEntry
-	cooldowns      map[string]map[ModelGroup]time.Time
-	suspended      map[string]bool
-	authErr        map[string]bool
-	quotaLookup    QuotaLookup
-	manualOverride string
-	now            func() time.Time
+	mu              sync.Mutex
+	accounts        []store.AccountConfig
+	pins            map[string]*pinEntry
+	cooldowns       map[string]map[ModelGroup]time.Time
+	suspended       map[string]bool
+	authErr         map[string]bool
+	quotaLookup     QuotaLookup
+	manualOverrides map[ModelGroup]string
+	now             func() time.Time
 }
 
 // New constructs a Router with the given priority-ordered accounts and clock.
@@ -126,12 +129,13 @@ func New(accounts []store.AccountConfig, now func() time.Time) *Router {
 		now = time.Now
 	}
 	return &Router{
-		accounts:  slices.Clone(accounts),
-		pins:      make(map[string]*pinEntry),
-		cooldowns: make(map[string]map[ModelGroup]time.Time),
-		suspended: make(map[string]bool),
-		authErr:   make(map[string]bool),
-		now:       now,
+		accounts:        slices.Clone(accounts),
+		pins:            make(map[string]*pinEntry),
+		cooldowns:       make(map[string]map[ModelGroup]time.Time),
+		suspended:       make(map[string]bool),
+		authErr:         make(map[string]bool),
+		manualOverrides: make(map[ModelGroup]string),
+		now:             now,
 	}
 }
 
@@ -154,30 +158,32 @@ func (r *Router) SetQuotaLookup(fn QuotaLookup) {
 	r.quotaLookup = fn
 }
 
-// ClearManualOverride removes any active manual switch override so new
-// selections follow smart ranking immediately.
+// ClearManualOverride removes all active per-group manual switch overrides so
+// new selections follow smart ranking immediately.
 func (r *Router) ClearManualOverride() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.manualOverride = ""
+	clear(r.manualOverrides)
 }
 
 // UpdateAccounts replaces the configured priority-ordered account list and
-// clears the manual override if that alias is missing or disabled.
+// clears any manual override whose alias is missing or disabled.
 func (r *Router) UpdateAccounts(accounts []store.AccountConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.accounts = slices.Clone(accounts)
-	if r.manualOverride != "" {
-		found := false
-		for _, acct := range r.accounts {
-			if acct.Alias == r.manualOverride && acct.Enabled {
-				found = true
-				break
-			}
+	if len(r.manualOverrides) == 0 {
+		return
+	}
+	enabled := make(map[string]bool, len(r.accounts))
+	for _, acct := range r.accounts {
+		if acct.Enabled {
+			enabled[acct.Alias] = true
 		}
-		if !found {
-			r.manualOverride = ""
+	}
+	for grp, alias := range r.manualOverrides {
+		if !enabled[alias] {
+			delete(r.manualOverrides, grp)
 		}
 	}
 }
@@ -218,16 +224,21 @@ func (r *Router) SwitchAll(alias string) (prevPrimary string, pinsMoved int, err
 		return "", 0, fmt.Errorf("%w: %q", ErrAccountAuthError, alias)
 	}
 
-	// 2. Promote alias to priority index 0, preserving relative order of others.
-	prevPrimary = r.accounts[0].Alias
+	// 2. Capture effective primary before mutating state, then promote alias to index 0.
+	if active, ok := r.pickFirstEligibleLocked(GroupGemini, now, ""); ok {
+		prevPrimary = active
+	} else {
+		prevPrimary = r.accounts[0].Alias
+	}
 	if targetIdx > 0 {
 		target := r.accounts[targetIdx]
 		copy(r.accounts[1:targetIdx+1], r.accounts[0:targetIdx])
 		r.accounts[0] = target
 	}
 
-	// 3. Record manual override, clear cooldowns on alias, and re-pin other conversations.
-	r.manualOverride = alias
+	// 3. Record per-group manual overrides, clear cooldowns on alias, and re-pin other conversations.
+	r.manualOverrides[GroupGemini] = alias
+	r.manualOverrides[Group3P] = alias
 	delete(r.cooldowns, alias)
 	for _, pin := range r.pins {
 		if pin.alias == alias {
@@ -368,9 +379,7 @@ func (r *Router) MarkSuspended(alias string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.suspended[alias] = true
-	if r.manualOverride == alias {
-		r.manualOverride = ""
-	}
+	r.clearManualOverrideForAliasLocked(alias)
 }
 
 // ClearSuspended removes the suspension quarantine from an account.
@@ -387,16 +396,14 @@ func (r *Router) MarkAuthError(alias string, hasErr bool) {
 	defer r.mu.Unlock()
 	if hasErr {
 		r.authErr[alias] = true
-		if r.manualOverride == alias {
-			r.manualOverride = ""
-		}
+		r.clearManualOverrideForAliasLocked(alias)
 		return
 	}
 	delete(r.authErr, alias)
 }
 
 // Failover marks (failedAlias, group) in cooldown until until, selects the next
-// eligible fill-first account (excluding failedAlias), and for non-empty
+// highest-ranked eligible account (excluding failedAlias), and for non-empty
 // cascadeIDs generates a fresh UUIDv4 tuple bound to the new account.
 // If cascadeID has already been moved to a different eligible account by a
 // concurrent failover, that existing pin and Remap are reused.
@@ -532,8 +539,16 @@ func (r *Router) setCooldownLocked(alias string, group ModelGroup, until time.Ti
 		r.cooldowns[alias] = cds
 	}
 	cds[group] = until
-	if r.manualOverride == alias {
-		r.manualOverride = ""
+	if r.manualOverrides[group] == alias {
+		delete(r.manualOverrides, group)
+	}
+}
+
+func (r *Router) clearManualOverrideForAliasLocked(alias string) {
+	for grp, ov := range r.manualOverrides {
+		if ov == alias {
+			delete(r.manualOverrides, grp)
+		}
 	}
 }
 
@@ -604,7 +619,7 @@ func (r *Router) rankEligibleAccountsLocked(group ModelGroup, now time.Time, exc
 		cand := rankedAccount{
 			acct:           acct,
 			index:          i,
-			manualOverride: r.manualOverride != "" && acct.Alias == r.manualOverride,
+			manualOverride: r.manualOverrides[group] != "" && acct.Alias == r.manualOverrides[group],
 		}
 		if r.quotaLookup != nil {
 			if q, ok := r.quotaLookup(acct.Alias, group); ok {

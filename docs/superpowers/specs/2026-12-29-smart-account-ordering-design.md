@@ -90,15 +90,14 @@ This prevents untouched accounts from swapping order due to sub-second differenc
 ### Manual Switch Override and Pins
 
 - **Conversation pins:** `Select` keeps existing 24-hour pins untouched as long as the pinned account remains eligible. Smart ordering applies to new conversations, expired/ineligible pins, and failovers.
-- **Manual switch (`SwitchAll`):** Records `manualOverride = alias` in addition to promoting `alias` to index 0, clearing its cooldowns, and remapping active pins.
-- **Clearing override:** `manualOverride` is cleared automatically when that account enters cooldown (`MarkCooldown` / `Failover`), is marked suspended or auth-errored, is disabled or removed in `UpdateAccounts`, or when `ClearManualOverride()` is called on `POST /reload`.
+- **Manual switch (`SwitchAll`):** Captures the currently effective Gemini primary as `prevPrimary`, records per-group manual overrides (`manualOverrides[GroupGemini]` and `manualOverrides[Group3P]`) in addition to promoting `alias` to index 0, clearing its cooldowns, and remapping active pins.
+- **Clearing override:** A group's manual override clears when that account enters cooldown for that group (`MarkCooldown` / `Failover`), while suspension, auth error, disabling/removing in `UpdateAccounts`, `ClearManualOverride()` on `POST /reload`, or daemon restart clears all groups.
 
 ### Status API and UI Ordering
 
-- `Router.EffectiveOrder(group ModelGroup)` returns configured accounts ordered by smart priority for `group` (ineligible accounts stay at the end in config order).
-- `Router.ActiveAccount(group ModelGroup)` returns the account that would currently be selected for `group` (using smart priority, or earliest cooldown if all eligible accounts are cooling down).
-- `admin.buildStatus` populates `StatusResponse.Active` via `Router.ActiveAccount` for `GroupGemini` and `Group3P`, and orders `StatusResponse.Accounts` using `Router.EffectiveOrder(router.GroupGemini)`.
-- `cmd/agy-pool/main.go` wires `qCache` into `rt.SetQuotaLookup(...)` and clears manual override on `POST /reload`.
+- `Router.SnapshotForGroup(group ModelGroup)` returns eligible accounts ordered by smart priority for `group`, followed by ineligible accounts in configured order.
+- `admin.buildStatus` merges `TokenManager.HasAuthError`, re-partitions ineligible accounts to the end, resolves `StatusResponse.Active` per group (`GroupGemini` and `Group3P`, with earliest-cooldown fallback), and returns `StatusResponse.Accounts` in `GroupGemini` smart order.
+- `cmd/agy-pool/main.go` wires `qCache.LookupGroupQuota` into `rt.SetQuotaLookup(...)` and calls `rt.ClearManualOverride()` on `POST /reload`.
 
 ## What Is Left to the Builder
 

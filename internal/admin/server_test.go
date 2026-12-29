@@ -692,11 +692,13 @@ func TestAdminReloadClearsManualSwitchOverride(t *testing.T) {
 	})
 	rt.SetQuotaLookup(qCache.LookupGroupQuota)
 
+	evLog := events.NewLog(nil, 20, nil)
 	h := admin.NewHandlerWithOptions(admin.Options{
 		Store:  st,
 		Router: rt,
 		Tokens: tm,
 		Cache:  qCache,
+		Events: evLog,
 		Now:    func() time.Time { return now },
 	})
 
@@ -716,6 +718,10 @@ func TestAdminReloadClearsManualSwitchOverride(t *testing.T) {
 	}
 	if afterSwitch.Active[router.GroupGemini] != "acct1" {
 		t.Fatalf("Active[gemini] after manual switch = %q, want %q", afterSwitch.Active[router.GroupGemini], "acct1")
+	}
+	if len(afterSwitch.Events) == 0 || afterSwitch.Events[0].Type != "manual_switch" ||
+		afterSwitch.Events[0].From != "acct2" || afterSwitch.Events[0].To != "acct1" {
+		t.Fatalf("manual_switch event = %+v, want From=acct2 To=acct1", afterSwitch.Events)
 	}
 
 	reloadRec := httptest.NewRecorder()
@@ -792,7 +798,21 @@ func TestAdminStatusActiveSkipsTokenAuthErrorPerGroup(t *testing.T) {
 	if got.Active[router.Group3P] != "acct2" {
 		t.Errorf("Active[3p] = %q, want %q (acct1 has auth error)", got.Active[router.Group3P], "acct2")
 	}
-	if !got.Accounts[1].AuthError {
-		t.Errorf("expected acct1 AuthError=true in status response: %+v", got.Accounts)
+	if len(got.Accounts) != 2 || got.Accounts[0].Alias != "acct2" || got.Accounts[1].Alias != "acct1" || !got.Accounts[1].AuthError {
+		t.Errorf("expected [acct2, acct1(auth_error)] in status response: %+v", got.Accounts)
+	}
+
+	// Mark top-ranked Gemini account (acct2) with TokenManager auth error and clear acct1;
+	// acct2 must move after eligible acct1 in StatusResponse.Accounts.
+	tm.ClearAuthError("acct1")
+	triggerTokenAuthError(t, st, tm, "acct2")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var got2 admin.StatusResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &got2); err != nil {
+		t.Fatalf("unmarshal second /status: %v", err)
+	}
+	if len(got2.Accounts) != 2 || got2.Accounts[0].Alias != "acct1" || got2.Accounts[1].Alias != "acct2" || !got2.Accounts[1].AuthError {
+		t.Errorf("expected eligible acct1 before auth-errored acct2: %+v", got2.Accounts)
 	}
 }

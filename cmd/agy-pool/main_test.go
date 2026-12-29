@@ -680,19 +680,28 @@ func TestCLIServeWiresQuotaCacheIntoRouter(t *testing.T) {
 	for time.Now().Before(deadline) {
 		resp, err := client.Get("http://" + adminAddr + "/status")
 		if err == nil {
-			decErr := json.NewDecoder(resp.Body).Decode(&status)
+			var next admin.StatusResponse
+			decErr := json.NewDecoder(resp.Body).Decode(&next)
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && decErr == nil &&
-				len(status.Accounts) == 2 && status.Accounts[0].Quota != nil && status.Accounts[1].Quota != nil {
-				ready = true
-				break
+			if resp.StatusCode == http.StatusOK && decErr == nil {
+				status = next
+				if len(next.Accounts) == 2 && next.Accounts[0].Quota != nil && next.Accounts[1].Quota != nil &&
+					next.Active[router.GroupGemini] == "acct2" && next.Active[router.Group3P] == "acct1" {
+					ready = true
+					break
+				}
 			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !ready {
 		cancel()
-		t.Fatalf("daemon did not populate quota cache on %s (last status=%+v, serve err=%v)", adminAddr, status, <-done)
+		var serveErr error
+		select {
+		case serveErr = <-done:
+		case <-time.After(2 * time.Second):
+		}
+		t.Fatalf("daemon did not converge to smart-ordered status on %s (last status=%+v, serve err=%v)", adminAddr, status, serveErr)
 	}
 
 	if status.Active[router.GroupGemini] != "acct2" {
