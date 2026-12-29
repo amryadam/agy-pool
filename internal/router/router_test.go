@@ -561,3 +561,413 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func timePtr(t time.Time) *time.Time {
+	cp := t
+	return &cp
+}
+
+func TestSmartOrderingWeeklyFirstAnd5HTiebreaker(t *testing.T) {
+	t.Run("weekly_soonest_ahead_of_untouched", func(t *testing.T) {
+		clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+		now := clk.Now()
+		accounts := []store.AccountConfig{
+			{Alias: "acct1", Email: "one@example.com", Enabled: true},
+			{Alias: "acct2", Email: "two@example.com", Enabled: true},
+			{Alias: "acct3", Email: "three@example.com", Enabled: true},
+			{Alias: "acct4", Email: "four@example.com", Enabled: false},
+		}
+		quotas := map[string]GroupQuota{
+			"acct1": {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+				FiveHour:  &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(5 * time.Hour))},
+			},
+			"acct2": {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(2 * 24 * time.Hour))},
+				FiveHour:  &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(5 * time.Hour))},
+			},
+			"acct3": {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 0.8, ResetTime: timePtr(now.Add(12 * time.Hour))},
+				FiveHour:  &BucketQuota{RemainingFraction: 0.9, ResetTime: timePtr(now.Add(4 * time.Hour))},
+			},
+		}
+
+		r := New(accounts, clk.Now)
+		r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+			if group != GroupGemini {
+				return GroupQuota{}, false
+			}
+			q, ok := quotas[alias]
+			return q, ok
+		})
+
+		dec, ok := r.Select("", GroupGemini)
+		if !ok || dec.Alias != "acct3" {
+			t.Fatalf("Select = (%+v, %v), want acct3", dec, ok)
+		}
+
+		statuses, pins := r.SnapshotForGroup(GroupGemini)
+		if pins != 0 {
+			t.Fatalf("pins = %d, want 0", pins)
+		}
+		wantOrder := []string{"acct3", "acct2", "acct1", "acct4"}
+		if len(statuses) != len(wantOrder) {
+			t.Fatalf("len(statuses) = %d, want %d (%+v)", len(statuses), len(wantOrder), statuses)
+		}
+		for i, want := range wantOrder {
+			if statuses[i].Alias != want {
+				t.Fatalf("statuses[%d].Alias = %q, want %q (all=%+v)", i, statuses[i].Alias, want, statuses)
+			}
+		}
+	})
+
+	t.Run("five_hour_tiebreaker_when_weekly_tied", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			weekly func(now time.Time) *BucketQuota
+		}{
+			{
+				name: "both_untouched",
+				weekly: func(now time.Time) *BucketQuota {
+					return &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))}
+				},
+			},
+			{
+				name: "identical_ticking_weekly",
+				weekly: func(now time.Time) *BucketQuota {
+					return &BucketQuota{RemainingFraction: 0.7, ResetTime: timePtr(now.Add(2 * 24 * time.Hour))}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+				now := clk.Now()
+				accounts := []store.AccountConfig{
+					{Alias: "acct1", Email: "one@example.com", Enabled: true},
+					{Alias: "acct2", Email: "two@example.com", Enabled: true},
+				}
+				quotas := map[string]GroupQuota{
+					"acct1": {
+						FetchedAt: now,
+						Weekly:    tc.weekly(now),
+						FiveHour:  &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(5 * time.Hour))},
+					},
+					"acct2": {
+						FetchedAt: now,
+						Weekly:    tc.weekly(now),
+						FiveHour:  &BucketQuota{RemainingFraction: 0.6, ResetTime: timePtr(now.Add(2 * time.Hour))},
+					},
+				}
+
+				r := New(accounts, clk.Now)
+				r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+					q, ok := quotas[alias]
+					return q, ok
+				})
+
+				dec, ok := r.Select("", GroupGemini)
+				if !ok || dec.Alias != "acct2" {
+					t.Fatalf("Select = (%+v, %v), want acct2", dec, ok)
+				}
+			})
+		}
+	})
+}
+
+func TestSmartOrderingUntouchedWindowStability(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	now := clk.Now()
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+	}
+
+	quotas := map[string]GroupQuota{
+		"acct1": {
+			FetchedAt: now,
+			Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+		},
+		"acct2": {
+			FetchedAt: now.Add(-time.Second),
+			Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7*24*time.Hour - time.Second))},
+		},
+	}
+
+	r := New(accounts, clk.Now)
+	r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+		q, ok := quotas[alias]
+		return q, ok
+	})
+
+	dec, ok := r.Select("", GroupGemini)
+	if !ok || dec.Alias != "acct1" {
+		t.Fatalf("untouched jitter Select = (%+v, %v), want acct1", dec, ok)
+	}
+
+	// RemainingFraction < 1.0 marks acct2 ticking even when ResetTime is within the 5m margin.
+	fetched2 := now.Add(-time.Minute)
+	quotas["acct2"] = GroupQuota{
+		FetchedAt: fetched2,
+		Weekly:    &BucketQuota{RemainingFraction: 0.99, ResetTime: timePtr(fetched2.Add(7*24*time.Hour - time.Minute))},
+	}
+	dec, ok = r.Select("", GroupGemini)
+	if !ok || dec.Alias != "acct2" {
+		t.Fatalf("consumed within margin Select = (%+v, %v), want acct2", dec, ok)
+	}
+}
+
+func TestSmartOrderingExhaustedAndExpiredReset(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	start := clk.Now()
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+	}
+
+	quotas := map[string]GroupQuota{
+		"acct1": {
+			FetchedAt: start,
+			Weekly:    &BucketQuota{RemainingFraction: 0.0, ResetTime: timePtr(start.Add(2 * time.Hour))},
+		},
+		"acct2": {
+			FetchedAt: start,
+			Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(start.Add(7 * 24 * time.Hour))},
+		},
+	}
+
+	r := New(accounts, clk.Now)
+	r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+		q, ok := quotas[alias]
+		return q, ok
+	})
+
+	dec, ok := r.Select("", GroupGemini)
+	if !ok || dec.Alias != "acct2" {
+		t.Fatalf("exhausted acct1 Select = (%+v, %v), want acct2", dec, ok)
+	}
+
+	// Past acct1's reset time, acct1 is neither exhausted nor ticking and wins by config order.
+	clk.Advance(2*time.Hour + time.Second)
+	dec, ok = r.Select("", GroupGemini)
+	if !ok || dec.Alias != "acct1" {
+		t.Fatalf("after reset expiry Select = (%+v, %v), want acct1", dec, ok)
+	}
+
+	// Threshold boundary: 0.01 on 5h bucket with future reset is also exhausted.
+	now := clk.Now()
+	quotas["acct1"] = GroupQuota{
+		FetchedAt: now,
+		FiveHour:  &BucketQuota{RemainingFraction: 0.01, ResetTime: timePtr(now.Add(30 * time.Minute))},
+	}
+	dec, ok = r.Select("", GroupGemini)
+	if !ok || dec.Alias != "acct2" {
+		t.Fatalf("5h exhausted acct1 Select = (%+v, %v), want acct2", dec, ok)
+	}
+}
+
+func TestSmartOrderingPerGroupAndMissingQuota(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	now := clk.Now()
+	accounts := []store.AccountConfig{
+		{Alias: "acct1", Email: "one@example.com", Enabled: true},
+		{Alias: "acct2", Email: "two@example.com", Enabled: true},
+		{Alias: "acct3", Email: "three@example.com", Enabled: true},
+	}
+	quotas := map[string]map[ModelGroup]GroupQuota{
+		"acct1": {
+			GroupGemini: {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+			},
+			Group3P: {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 0.5, ResetTime: timePtr(now.Add(6 * time.Hour))},
+			},
+		},
+		"acct2": {
+			GroupGemini: {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 0.8, ResetTime: timePtr(now.Add(24 * time.Hour))},
+			},
+			Group3P: {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 0.0, ResetTime: nil},
+				FiveHour:  &BucketQuota{RemainingFraction: 0.0, ResetTime: nil},
+			},
+		},
+	}
+
+	r := New(accounts, clk.Now)
+	r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+		byGroup, ok := quotas[alias]
+		if !ok {
+			return GroupQuota{}, false
+		}
+		q, ok := byGroup[group]
+		return q, ok
+	})
+
+	decGem, ok := r.Select("", GroupGemini)
+	if !ok || decGem.Alias != "acct2" {
+		t.Fatalf("Select(GroupGemini) = (%+v, %v), want acct2", decGem, ok)
+	}
+	dec3P, ok := r.Select("", Group3P)
+	if !ok || dec3P.Alias != "acct1" {
+		t.Fatalf("Select(Group3P) = (%+v, %v), want acct1", dec3P, ok)
+	}
+
+	// Missing quota (acct3) ranks ahead of a cached-exhausted account even if exhausted appears earlier.
+	quotas["acct1"][GroupGemini] = GroupQuota{
+		FetchedAt: now,
+		Weekly:    &BucketQuota{RemainingFraction: 0.0, ResetTime: timePtr(now.Add(3 * time.Hour))},
+	}
+	quotas["acct2"][GroupGemini] = GroupQuota{
+		FetchedAt: now,
+		Weekly:    &BucketQuota{RemainingFraction: 0.0, ResetTime: timePtr(now.Add(2 * time.Hour))},
+	}
+	decGem, ok = r.Select("", GroupGemini)
+	if !ok || decGem.Alias != "acct3" {
+		t.Fatalf("Select(GroupGemini) with acct1/acct2 exhausted = (%+v, %v), want acct3", decGem, ok)
+	}
+}
+
+func TestSmartOrderingPreservesPinsAndManualOverrideLifecycle(t *testing.T) {
+	newSetup := func() (*fakeClock, *Router, map[string]GroupQuota) {
+		clk := newFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+		now := clk.Now()
+		accounts := []store.AccountConfig{
+			{Alias: "acct1", Email: "one@example.com", Enabled: true},
+			{Alias: "acct2", Email: "two@example.com", Enabled: true},
+		}
+		quotas := map[string]GroupQuota{
+			"acct1": {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 1.0, ResetTime: timePtr(now.Add(7 * 24 * time.Hour))},
+			},
+			"acct2": {
+				FetchedAt: now,
+				Weekly:    &BucketQuota{RemainingFraction: 0.5, ResetTime: timePtr(now.Add(6 * time.Hour))},
+			},
+		}
+		r := New(accounts, clk.Now)
+		r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+			q, ok := quotas[alias]
+			return q, ok
+		})
+		return clk, r, quotas
+	}
+
+	t.Run("pin_stays_even_when_other_account_has_sooner_reset", func(t *testing.T) {
+		_, r, quotas := newSetup()
+		// Start with no quota lookup so conv-pin pins to acct1, then enable smart ranking.
+		r.SetQuotaLookup(nil)
+		if dec, ok := r.Select("conv-pin", GroupGemini); !ok || dec.Alias != "acct1" {
+			t.Fatalf("initial Select = (%+v, %v), want acct1", dec, ok)
+		}
+		r.SetQuotaLookup(func(alias string, group ModelGroup) (GroupQuota, bool) {
+			q, ok := quotas[alias]
+			return q, ok
+		})
+
+		dec, ok := r.Select("conv-pin", GroupGemini)
+		if !ok || dec.Alias != "acct1" || dec.Remap != nil {
+			t.Fatalf("pinned Select = (%+v, %v), want acct1/nil", dec, ok)
+		}
+		// Unpinned request picks ticking acct2.
+		fresh, ok := r.Select("", GroupGemini)
+		if !ok || fresh.Alias != "acct2" {
+			t.Fatalf("fresh Select = (%+v, %v), want acct2", fresh, ok)
+		}
+	})
+
+	clearCases := []struct {
+		name  string
+		clear func(clk *fakeClock, r *Router)
+	}{
+		{
+			name: "active_cooldown",
+			clear: func(clk *fakeClock, r *Router) {
+				// Expired cooldown must not clear manual override.
+				r.MarkCooldown("acct1", GroupGemini, clk.Now().Add(-time.Second))
+				if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct1" {
+					t.Fatalf("after expired cooldown Select = (%+v, %v), want acct1", dec, ok)
+				}
+				r.MarkCooldown("acct1", GroupGemini, clk.Now().Add(5*time.Minute))
+				clk.Advance(6 * time.Minute)
+			},
+		},
+		{
+			name: "suspended",
+			clear: func(_ *fakeClock, r *Router) {
+				r.MarkSuspended("acct1")
+				r.ClearSuspended("acct1")
+			},
+		},
+		{
+			name: "auth_error",
+			clear: func(_ *fakeClock, r *Router) {
+				r.MarkAuthError("acct1", true)
+				r.MarkAuthError("acct1", false)
+			},
+		},
+		{
+			name: "update_accounts_disabled",
+			clear: func(_ *fakeClock, r *Router) {
+				r.UpdateAccounts([]store.AccountConfig{
+					{Alias: "acct1", Email: "one@example.com", Enabled: false},
+					{Alias: "acct2", Email: "two@example.com", Enabled: true},
+				})
+				r.UpdateAccounts([]store.AccountConfig{
+					{Alias: "acct1", Email: "one@example.com", Enabled: true},
+					{Alias: "acct2", Email: "two@example.com", Enabled: true},
+				})
+			},
+		},
+		{
+			name: "update_accounts_removed",
+			clear: func(_ *fakeClock, r *Router) {
+				r.UpdateAccounts([]store.AccountConfig{
+					{Alias: "acct2", Email: "two@example.com", Enabled: true},
+				})
+				r.UpdateAccounts([]store.AccountConfig{
+					{Alias: "acct1", Email: "one@example.com", Enabled: true},
+					{Alias: "acct2", Email: "two@example.com", Enabled: true},
+				})
+			},
+		},
+		{
+			name: "explicit_clear",
+			clear: func(_ *fakeClock, r *Router) {
+				r.ClearManualOverride()
+			},
+		},
+	}
+
+	for _, tc := range clearCases {
+		t.Run("override_cleared_by_"+tc.name, func(t *testing.T) {
+			clk, r, _ := newSetup()
+
+			// Before SwitchAll, ticking acct2 beats untouched acct1.
+			if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct2" {
+				t.Fatalf("before SwitchAll Select = (%+v, %v), want acct2", dec, ok)
+			}
+
+			if _, _, err := r.SwitchAll("acct1"); err != nil {
+				t.Fatalf("SwitchAll(acct1): %v", err)
+			}
+			if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct1" {
+				t.Fatalf("with manual override Select = (%+v, %v), want acct1", dec, ok)
+			}
+
+			tc.clear(clk, r)
+			if dec, ok := r.Select("", GroupGemini); !ok || dec.Alias != "acct2" {
+				t.Fatalf("after %s Select = (%+v, %v), want acct2", tc.name, dec, ok)
+			}
+		})
+	}
+}
