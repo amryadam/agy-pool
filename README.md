@@ -13,6 +13,7 @@ Existing account switchers replace the active macOS Keychain entry and terminate
 - **Admin API (`127.0.0.1:8319`)** serves `/healthz`, `/status`, and `/reload` on loopback.
 
 Requests use weekly-first smart account ranking per model group (`gemini` vs `3p`) — preferring eligible accounts with usable quota whose ticking weekly window resets soonest, then soonest ticking 5-hour window, with `config.json` order as tiebreaker — alongside 24-hour per-conversation (`cascade_id`) stickiness, independent per-group cooldowns, and transparent failover on `429` / `RESOURCE_EXHAUSTED` before response streaming begins.
+A cooldown lasts until the quota reset time, but ends early when a quota refresh at least 5 minutes after the rate limit shows the group's quota is available again (for example after Google resets limits ahead of schedule).
 Manual switches (`POST /accounts/switch` or the menu bar **Switch** button) override smart ranking for both groups until that group enters cooldown, or until the account is suspended, gets an auth error, is disabled/removed, `POST /reload` runs, or the daemon restarts.
 
 ## Disclaimer
