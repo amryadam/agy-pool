@@ -816,3 +816,64 @@ func TestAdminStatusActiveSkipsTokenAuthErrorPerGroup(t *testing.T) {
 		t.Errorf("expected eligible acct1 before auth-errored acct2: %+v", got2.Accounts)
 	}
 }
+
+func TestAdminQuotaRefreshLiftsCooldownAfterEarlyReset(t *testing.T) {
+	accounts := []store.AccountConfig{
+		{Alias: "primary", Email: "primary@example.com", Enabled: true},
+		{Alias: "backup", Email: "backup@example.com", Enabled: true},
+	}
+	_, st, _, tm := newTestEnv(t, accounts)
+	for _, acct := range accounts {
+		if err := st.SaveToken(acct.Alias, store.Token{
+			AccessToken:  "tok-" + acct.Alias,
+			TokenType:    "Bearer",
+			RefreshToken: "ref-" + acct.Alias,
+			Expiry:       time.Now().UTC().Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("SaveToken(%s): %v", acct.Alias, err)
+		}
+	}
+
+	// Upstream reports primary as fully reset and backup as still exhausted.
+	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fraction := "1"
+		if r.Header.Get("Authorization") == "Bearer tok-backup" {
+			fraction = "0"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"groups":[{"buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":` + fraction + `}]}]}`))
+	}))
+	defer quotaSrv.Close()
+
+	qCache := quota.NewCache()
+	qClient := quota.NewClient(quotaSrv.URL, quotaSrv.Client())
+	qClient.SetCache(qCache)
+
+	// Both accounts were rate limited an hour ago with a reset days away.
+	now := time.Now().Add(-time.Hour)
+	rt := router.New(accounts, func() time.Time { return now })
+	rt.SetQuotaLookup(qCache.LookupGroupQuota)
+	until := now.Add(72 * time.Hour)
+	rt.MarkCooldown("primary", router.GroupGemini, until)
+	rt.MarkCooldown("backup", router.GroupGemini, until)
+	now = now.Add(time.Hour)
+
+	h := admin.NewHandlerWithOptions(admin.Options{
+		Store: st, Router: rt, Tokens: tm, Quota: qClient, Cache: qCache,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/quota/refresh?force=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /quota/refresh = %d, want 200", rec.Code)
+	}
+	var status admin.StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal refresh status: %v", err)
+	}
+	for _, acct := range status.Accounts {
+		_, cooling := acct.Cooldowns[router.GroupGemini]
+		if want := acct.Alias == "backup"; cooling != want {
+			t.Errorf("%s gemini cooling = %v, want %v", acct.Alias, cooling, want)
+		}
+	}
+}

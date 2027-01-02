@@ -1091,3 +1091,88 @@ func TestSmartOrderingFailoverAndIneligiblePin(t *testing.T) {
 		t.Fatalf("Select(conv-pin) after acct1 cooldown = (%+v, %v), want acct3 with remap", moved, ok)
 	}
 }
+
+func TestQuotaRecoveryLiftsCooldownEarly(t *testing.T) {
+	start := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	weeklyReset := start.Add(72 * time.Hour)
+	full := func(fetchedAt time.Time) GroupQuota {
+		return GroupQuota{
+			FetchedAt: fetchedAt,
+			Weekly:    &BucketQuota{RemainingFraction: 1, ResetTime: &weeklyReset},
+			FiveHour:  &BucketQuota{RemainingFraction: 1, ResetTime: timePtr(fetchedAt.Add(5 * time.Hour))},
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		quota       func(fetchedAt time.Time) GroupQuota
+		found       bool
+		fetchedWait time.Duration
+		wantCooling bool
+	}{
+		{"all buckets recovered", full, true, 10 * time.Minute, false},
+		{"recovered exactly at minimum hold", full, true, 5 * time.Minute, false},
+		{"summary fetched within minimum hold", full, true, 4 * time.Minute, true},
+		{"summary older than cooldown", full, true, -time.Minute, true},
+		{"weekly still exhausted", func(at time.Time) GroupQuota {
+			q := full(at)
+			q.Weekly.RemainingFraction = 0.01
+			return q
+		}, true, 10 * time.Minute, true},
+		{"5h exhausted without reset time", func(at time.Time) GroupQuota {
+			q := full(at)
+			q.FiveHour = &BucketQuota{RemainingFraction: 0}
+			return q
+		}, true, 10 * time.Minute, true},
+		{"no buckets", func(at time.Time) GroupQuota {
+			return GroupQuota{FetchedAt: at}
+		}, true, 10 * time.Minute, true},
+		{"quota missing", full, false, 10 * time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock(start)
+			r := New([]store.AccountConfig{{Alias: "primary", Enabled: true}}, clock.Now)
+			r.SetQuotaLookup(func(_ string, group ModelGroup) (GroupQuota, bool) {
+				if group != GroupGemini {
+					return GroupQuota{}, false
+				}
+				return tc.quota(start.Add(tc.fetchedWait)), tc.found
+			})
+			r.MarkCooldown("primary", GroupGemini, weeklyReset)
+			r.MarkCooldown("primary", Group3P, weeklyReset)
+			clock.Advance(11 * time.Minute)
+
+			statuses, _ := r.Snapshot()
+			if _, cooling := statuses[0].Cooldowns[GroupGemini]; cooling != tc.wantCooling {
+				t.Errorf("Snapshot gemini cooling = %v, want %v", cooling, tc.wantCooling)
+			}
+			if _, cooling := statuses[0].Cooldowns[Group3P]; !cooling {
+				t.Error("Snapshot 3p cooldown was lifted without 3p quota evidence")
+			}
+			if _, ok := r.Select("", GroupGemini); ok == tc.wantCooling {
+				t.Errorf("Select(gemini) ok = %v, want %v", ok, !tc.wantCooling)
+			}
+		})
+	}
+}
+
+func TestRepeatedRateLimitRestartsCooldownMinimumHold(t *testing.T) {
+	start := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	clock := newFakeClock(start)
+	r := New([]store.AccountConfig{{Alias: "primary", Enabled: true}}, clock.Now)
+	r.SetQuotaLookup(func(string, ModelGroup) (GroupQuota, bool) {
+		return GroupQuota{
+			FetchedAt: start.Add(10 * time.Minute),
+			Weekly:    &BucketQuota{RemainingFraction: 1},
+		}, true
+	})
+
+	r.MarkCooldown("primary", GroupGemini, start.Add(72*time.Hour))
+	clock.Advance(8 * time.Minute)
+	r.MarkCooldown("primary", GroupGemini, start.Add(72*time.Hour))
+	clock.Advance(3 * time.Minute)
+
+	if _, ok := r.Select("", GroupGemini); ok {
+		t.Error("Select succeeded on a summary fetched 2m after the latest rate limit, want cooldown held")
+	}
+}

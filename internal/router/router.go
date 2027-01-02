@@ -41,6 +41,11 @@ const (
 	weeklyWindow            = 7 * 24 * time.Hour
 	fiveHourWindow          = 5 * time.Hour
 	untouchedWindowMargin   = 5 * time.Minute
+
+	// cooldownMinHold is how long after a rate limit a quota summary must be
+	// fetched before it can lift the cooldown. It absorbs upstream quota lag and
+	// keeps short rate limits that never exhausted a bucket in force.
+	cooldownMinHold = 5 * time.Minute
 )
 
 // BucketQuota describes one quota window (weekly or 5h) for a model group.
@@ -93,6 +98,11 @@ type pinEntry struct {
 	lastUsed time.Time
 }
 
+type cooldownEntry struct {
+	since time.Time // most recent rate limit
+	until time.Time
+}
+
 // Router manages weekly-first smart account selection, conversation
 // stickiness, per-(account, group) cooldowns, suspension/auth-error
 // quarantine, and failover ID remapping.
@@ -109,12 +119,15 @@ type pinEntry struct {
 //       -> pinned on another account -> new UUIDv4 remap
 //       -> fresh conversation -> nil remap (untouched raw IDs)
 //
+// A cooldown ends at its reset time, or earlier once a newer quota summary
+// shows every bucket in the group usable again.
+//
 // Locking: mu guards all mutable routing state; callers receive value copies.
 type Router struct {
 	mu              sync.Mutex
 	accounts        []store.AccountConfig
 	pins            map[string]*pinEntry
-	cooldowns       map[string]map[ModelGroup]time.Time
+	cooldowns       map[string]map[ModelGroup]cooldownEntry
 	suspended       map[string]bool
 	authErr         map[string]bool
 	quotaLookup     QuotaLookup
@@ -131,7 +144,7 @@ func New(accounts []store.AccountConfig, now func() time.Time) *Router {
 	return &Router{
 		accounts:        slices.Clone(accounts),
 		pins:            make(map[string]*pinEntry),
-		cooldowns:       make(map[string]map[ModelGroup]time.Time),
+		cooldowns:       make(map[string]map[ModelGroup]cooldownEntry),
 		suspended:       make(map[string]bool),
 		authErr:         make(map[string]bool),
 		manualOverrides: make(map[ModelGroup]string),
@@ -151,7 +164,8 @@ func ClassifyModel(model string) ModelGroup {
 }
 
 // SetQuotaLookup attaches an optional quota reader used to rank eligible
-// accounts per model group. Passing nil falls back to configured order.
+// accounts per model group and to lift cooldowns whose quota recovered early.
+// Passing nil falls back to configured order and fixed cooldown deadlines.
 func (r *Router) SetQuotaLookup(fn QuotaLookup) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -327,7 +341,7 @@ func (r *Router) SelectEarliestCooldown(cascadeID string, group ModelGroup) (Rou
 			bestAlias = acct.Alias
 			break
 		}
-		until := r.cooldowns[acct.Alias][group]
+		until := r.cooldowns[acct.Alias][group].until
 		if bestAlias == "" || until.Before(bestTime) {
 			bestAlias = acct.Alias
 			bestTime = until
@@ -367,7 +381,8 @@ func (r *Router) SelectEarliestCooldown(cascadeID string, group ModelGroup) (Rou
 	return RouteDecision{Alias: bestAlias, Remap: nil}, true
 }
 
-// MarkCooldown puts (alias, group) into cooldown until the specified time.
+// MarkCooldown puts (alias, group) into cooldown until the specified time, or
+// until a later quota summary shows the group has recovered.
 func (r *Router) MarkCooldown(alias string, group ModelGroup, until time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -497,20 +512,14 @@ func (r *Router) pinCountsLocked() map[string]int {
 
 func (r *Router) accountStatusLocked(acct store.AccountConfig, pinCounts map[string]int, now time.Time) AccountStatus {
 	var activeCooldowns map[ModelGroup]time.Time
-	if cds, ok := r.cooldowns[acct.Alias]; ok {
-		for grp, until := range cds {
-			if until.After(now) {
-				if activeCooldowns == nil {
-					activeCooldowns = make(map[ModelGroup]time.Time)
-				}
-				activeCooldowns[grp] = until
-			} else {
-				delete(cds, grp)
-			}
+	for grp, cd := range r.cooldowns[acct.Alias] {
+		if !r.isCoolingDownLocked(acct.Alias, grp, now) {
+			continue
 		}
-		if len(cds) == 0 {
-			delete(r.cooldowns, acct.Alias)
+		if activeCooldowns == nil {
+			activeCooldowns = make(map[ModelGroup]time.Time)
 		}
+		activeCooldowns[grp] = cd.until
 	}
 	return AccountStatus{
 		Alias:     acct.Alias,
@@ -535,10 +544,10 @@ func (r *Router) setCooldownLocked(alias string, group ModelGroup, until time.Ti
 	}
 	cds, ok := r.cooldowns[alias]
 	if !ok {
-		cds = make(map[ModelGroup]time.Time)
+		cds = make(map[ModelGroup]cooldownEntry)
 		r.cooldowns[alias] = cds
 	}
-	cds[group] = until
+	cds[group] = cooldownEntry{since: now, until: until}
 	if r.manualOverrides[group] == alias {
 		delete(r.manualOverrides, group)
 	}
@@ -552,16 +561,18 @@ func (r *Router) clearManualOverrideForAliasLocked(alias string) {
 	}
 }
 
+// isCoolingDownLocked reports whether (alias, group) is cooling down, removing
+// the cooldown when it has expired or quota has recovered early.
 func (r *Router) isCoolingDownLocked(alias string, group ModelGroup, now time.Time) bool {
 	cds, ok := r.cooldowns[alias]
 	if !ok {
 		return false
 	}
-	until, ok := cds[group]
+	cd, ok := cds[group]
 	if !ok {
 		return false
 	}
-	if until.After(now) {
+	if cd.until.After(now) && !r.hasQuotaRecoveredLocked(alias, group, cd.since) {
 		return true
 	}
 	delete(cds, group)
@@ -569,6 +580,28 @@ func (r *Router) isCoolingDownLocked(alias string, group ModelGroup, now time.Ti
 		delete(r.cooldowns, alias)
 	}
 	return false
+}
+
+// hasQuotaRecoveredLocked reports whether a summary fetched at least
+// cooldownMinHold after since shows every reported bucket above the exhausted
+// threshold. Missing quota data never counts as recovery.
+func (r *Router) hasQuotaRecoveredLocked(alias string, group ModelGroup, since time.Time) bool {
+	if r.quotaLookup == nil {
+		return false
+	}
+	q, ok := r.quotaLookup(alias, group)
+	if !ok || q.FetchedAt.Before(since.Add(cooldownMinHold)) {
+		return false
+	}
+	if q.Weekly == nil && q.FiveHour == nil {
+		return false
+	}
+	for _, b := range []*BucketQuota{q.Weekly, q.FiveHour} {
+		if b != nil && b.RemainingFraction <= quotaExhaustedThreshold {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Router) isEligibleAccountLocked(acct store.AccountConfig, group ModelGroup, now time.Time) bool {
